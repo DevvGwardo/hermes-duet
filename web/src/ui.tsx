@@ -29,12 +29,16 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
  * Agent text can come from a page the agent read, so it is treated as untrusted HTML. Scripts and handlers are
  * stripped by default, but DOMPurify's allowlist keeps `style`, `class` and form controls, which is enough to
  * draw a full-screen overlay over the app, or post to a bodyless route (stop the run, cancel a task) via a form.
- * `src` is left alone: images in replies are a supported thing to show.
+ * `src` is left alone: images in replies are a supported thing to show, and the hook above checks `<img src>`.
+ * `srcset`, `poster`, `background` and SVG `<image>`/`<feImage>` also fetch a URL on render, so they are dropped.
+ * `<video>`/`<audio>` sources and SVG paint references (`fill="url(…)"`) still pass here: the CSP blocks those.
  */
 const SANITIZE = {
   ADD_ATTR: ['target'],
-  FORBID_ATTR: ['style', 'class', 'id'],
-  FORBID_TAGS: ['form', 'input', 'button', 'select', 'textarea', 'option', 'fieldset', 'legend', 'label', 'style'],
+  FORBID_ATTR: ['style', 'class', 'id', 'srcset', 'poster', 'background'],
+  FORBID_TAGS: [
+    'form', 'input', 'button', 'select', 'textarea', 'option', 'fieldset', 'legend', 'label', 'style', 'image', 'feimage',
+  ],
 };
 
 function MarkdownBase({ text, className }: { text: string; className?: string }) {
