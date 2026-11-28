@@ -1,4 +1,4 @@
-import webpush from 'web-push';
+import webpush from './webpush';
 import type { Settings } from '../shared/types';
 import { db, items, kv, settings } from './db';
 import { config } from './config';
