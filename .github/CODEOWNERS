@@ -1,0 +1,15 @@
+# Default owner for everything
+* @DevvGwardo
+
+# Security-critical paths — require explicit review
+server/auth.ts @DevvGwardo
+server/approval.ts @DevvGwardo
+server/safety.ts @DevvGwardo
+server/payments.ts @DevvGwardo
+server/multipart.ts @DevvGwardo
+server/browser.ts @DevvGwardo
+server/index.ts @DevvGwardo
+server/runs/ @DevvGwardo
+
+# CI and release workflows
+.github/ @DevvGwardo
