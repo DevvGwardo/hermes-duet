@@ -79,12 +79,10 @@ export class Database {
       this.txDepth++;
       try {
         const result = fn();
-        this.txDepth--;
         if (depth === 0) this.raw.exec('COMMIT');
         else this.raw.exec(`RELEASE SAVEPOINT ${sp}`);
         return result;
       } catch (err) {
-        this.txDepth--;
         try {
           if (depth === 0) {
             this.raw.exec('ROLLBACK');
@@ -94,6 +92,8 @@ export class Database {
           }
         } catch {}
         throw err;
+      } finally {
+        this.txDepth--;
       }
     };
   }

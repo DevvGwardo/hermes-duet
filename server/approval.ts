@@ -36,8 +36,9 @@ export function approvalDecision(card: CardData, action: string, value: unknown)
 export function approvalPush(card: Item): PushPayload {
   const c = card.card!;
   const hermesCommand = c.hermes?.kind === 'approval';
-  const mustRead = hermesCommand || Boolean(c.draft);
-  const hint = hermesCommand ? 'Check the command first.' : 'Draft ready to read.';
+  const distinctContent = Boolean(c.content && c.content !== c.draft);
+  const mustRead = hermesCommand || Boolean(c.draft) || distinctContent;
+  const hint = hermesCommand ? 'Check the command first.' : distinctContent ? 'Outbound content ready to read.' : 'Draft ready to read.';
   return {
     title: 'Needs your OK',
     body: mustRead ? `${c.title}. ${hint}` : c.title,
@@ -147,6 +148,9 @@ export function approvalPrompt(card: Item, approved: boolean, age?: string | nul
   if (c.edited && c.draft) {
     // The note goes before the draft: everything after the blank line is the text to send.
     return `[approval ${card.id}] APPROVED with edits: "${c.title}". The user edited your draft, then tapped ${tapped}. Send exactly the text below, not your original draft, and otherwise do what the card described. Then confirm in one short line.${oldAskNote(age, 'edited')}${scoped}\n\n${c.draft}`;
+  }
+  if (c.content && c.content !== c.draft) {
+    return `[approval ${card.id}] APPROVED: "${c.title}". The user tapped ${tapped}. Send exactly the outbound content below, not a rewrite, and otherwise do only what the card described. Then confirm in one short line.${oldAskNote(age, 'approval')}${scoped}\n\n${c.content}`;
   }
   const asDrafted = c.draft ? ', sending the draft exactly as it was on the card' : '';
   return `[approval ${card.id}] APPROVED: "${c.title}". The user tapped ${tapped}. Go ahead and do exactly what the card described${asDrafted}, then confirm in one short line.${oldAskNote(age, 'approval')}${scoped}`;

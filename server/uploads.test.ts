@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { attachments, db } from './db';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { attachments, db, items, newId } from './db';
 import {
   MAX_UPLOAD_BYTES,
   ORPHAN_UPLOAD_TTL_MS,
@@ -13,7 +14,9 @@ import {
   normalizeMime,
   prune,
   pruneOrphanUploads,
+  saveStagedUpload,
   saveUpload,
+  uploadDir,
   uploadExt,
 } from './uploads';
 
@@ -80,6 +83,20 @@ describe('displayName', () => {
     expect(displayName('', 'audio/webm')).toBe('Voice memo.webm');
     expect(displayName('.hidden', 'image/png')).toBe('Upload.png');
     expect(displayName(undefined, 'application/pdf')).toBe('Upload.pdf');
+  });
+});
+
+describe('saveStagedUpload', () => {
+  test('adopts a multipart file without buffering it again', () => {
+    const incoming = join(uploadDir(), 'incoming');
+    mkdirSync(incoming, { recursive: true });
+    const staged = join(incoming, `staged-${newId()}`);
+    writeFileSync(staged, new Uint8Array([7, 8, 9]));
+    const att = saveStagedUpload({ path: staged, mime: 'image/png', filename: 'receipt.png' });
+    const stored = attachments.get(att.id)!;
+    expect(existsSync(staged)).toBe(false);
+    expect(Array.from(readFileSync(stored.path))).toEqual([7, 8, 9]);
+    deleteUnlinkedUpload(att.id);
   });
 });
 
@@ -167,7 +184,9 @@ describe('expanded audio formats, deleteUnlinkedUpload & orphan pruning', () => 
 
     const linked = saveUpload({ bytes: new Uint8Array([4, 5, 6]), mime: 'audio/flac', filename: 'keep.flac' });
     const linkedPath = attachments.get(linked.id)!.path;
-    attachments.link([linked.id], 'item-linked-test');
+    const parentId = `item-linked-${newId()}`;
+    items.save({ id: parentId, kind: 'user', text: 'parent', channel_id: 'chan-general', created_at: Date.now(), updated_at: Date.now() });
+    attachments.link([linked.id], parentId);
     expect(() => deleteUnlinkedUpload(linked.id)).toThrow(/already attached/);
     expect(attachments.get(linked.id)).not.toBeNull();
     expect(existsSync(linkedPath)).toBe(true);
@@ -178,7 +197,9 @@ describe('expanded audio formats, deleteUnlinkedUpload & orphan pruning', () => 
     const staleUnlinked = saveUpload({ bytes: new Uint8Array([1, 2]), mime: 'audio/mp3', filename: 'stale.mp3' });
     const freshUnlinked = saveUpload({ bytes: new Uint8Array([3, 4]), mime: 'audio/m4a', filename: 'fresh.m4a' });
     const staleLinked = saveUpload({ bytes: new Uint8Array([5, 6]), mime: 'audio/3gpp', filename: 'linked.3gp' });
-    attachments.link([staleLinked.id], 'item-keep-old');
+    const parentId = `item-keep-${newId()}`;
+    items.save({ id: parentId, kind: 'user', text: 'parent', channel_id: 'chan-general', created_at: Date.now(), updated_at: Date.now() });
+    attachments.link([staleLinked.id], parentId);
 
     const oldTs = now - ORPHAN_UPLOAD_TTL_MS - 60_000;
     db.query('UPDATE attachments SET created_at = ? WHERE id IN (?, ?)').run(oldTs, staleUnlinked.id, staleLinked.id);

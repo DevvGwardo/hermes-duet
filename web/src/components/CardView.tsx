@@ -128,6 +128,12 @@ export function CardView({ item, onOpenFile }: { item: Item; onOpenFile: (id: st
       ) : (
         <div className="approval-draft is-readonly">{card.draft}</div>
       ))}
+      {card.type === 'approval' && card.content && card.content !== card.draft && (
+        <div className="approval-draft is-readonly">
+          <strong>Outbound content</strong>
+          {card.content}
+        </div>
+      )}
       {age && <p className="card-age">{card.type === 'choice' ? `Asked ${age}` : `Written ${age} · check it still fits`}</p>}
       {card.type === 'approval' &&
         (pending ? (

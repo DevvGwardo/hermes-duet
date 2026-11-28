@@ -150,6 +150,7 @@ describe('quoted Windows command paths & speak safety', () => {
   const savedEnv = {
     ttsCmd: process.env.DUET_TTS_CMD,
     ttsUrl: process.env.DUET_TTS_URL,
+    ttsExt: process.env.DUET_TTS_EXT,
     sttCmd: process.env.DUET_STT_CMD,
     sttUrl: process.env.DUET_STT_URL,
   };
@@ -162,6 +163,7 @@ describe('quoted Windows command paths & speak safety', () => {
     };
     restore('DUET_TTS_CMD', savedEnv.ttsCmd);
     restore('DUET_TTS_URL', savedEnv.ttsUrl);
+    restore('DUET_TTS_EXT', savedEnv.ttsExt);
     restore('DUET_STT_CMD', savedEnv.sttCmd);
     restore('DUET_STT_URL', savedEnv.sttUrl);
     globalThis.fetch = realFetch;
@@ -180,11 +182,44 @@ describe('quoted Windows command paths & speak safety', () => {
     });
   });
 
+  test('command TTS validates extensions and returns the matching MIME', async () => {
+    process.env.DUET_TTS_CMD = 'fake-tts --output {out}';
+    process.env.DUET_TTS_EXT = 'aac';
+    const previous = __setAudioRunner(async (_cmd, args) => {
+      writeFileSync(args[args.length - 1]!, new Uint8Array([1, 2, 3]));
+      return { out: '', err: '', code: 0 };
+    });
+    try {
+      const clip = await speak(`aac test ${Date.now()} ${Math.random()}`);
+      expect(clip.path.endsWith('.aac')).toBe(true);
+      expect(clip.mime).toBe('audio/aac');
+      process.env.DUET_TTS_EXT = '.exe';
+      await expect(speak('bad extension')).rejects.toMatchObject({ status: 400 });
+    } finally {
+      __setAudioRunner(previous);
+    }
+  });
+
   test('missing TTS engine throws UserError 503', async () => {
     if (process.platform === 'darwin') return;
     delete process.env.DUET_TTS_URL;
     delete process.env.DUET_TTS_CMD;
     await expect(speak('Hello there')).rejects.toMatchObject({ status: 503 });
+  });
+
+  test('speak bounds concurrent synthesis across distinct clips', async () => {
+    process.env.DUET_TTS_URL = 'http://tts.local/speak';
+    let active = 0;
+    let maxActive = 0;
+    globalThis.fetch = (async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await Bun.sleep(20);
+      active--;
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    }) as any;
+    await Promise.all(Array.from({ length: 5 }, (_, i) => speak(`concurrency test ${i} ${Date.now()} ${Math.random()}`)));
+    expect(maxActive).toBeLessThanOrEqual(2);
   });
 
   test('speak deduplicates concurrent synthesis, writes atomically, and cleans temp files on failure', async () => {

@@ -81,20 +81,22 @@ export const api = {
   },
   /** Transcribe a recording locally. The server keeps the audio and returns the text plus the stored attachment.
    *  On 503 (transcription engine failed), the server still returns `{ error, attachment, text }` so the memo isn't lost. */
-  transcribe: async (blob: Blob, mimeType?: string): Promise<{ text: string; attachment: Attachment; error?: string }> => {
+  transcribe: async (blob: Blob, mimeType?: string, signal?: AbortSignal): Promise<{ text: string; attachment: Attachment; error?: string }> => {
     const res = await fetch('/api/audio/transcribe', {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': mimeType || blob.type || 'audio/webm' },
       body: blob,
+      signal,
     });
     return parseTranscribe(res);
   },
   /** Retry transcription on an already-uploaded audio attachment by id. */
-  retryTranscribe: async (id: string): Promise<{ text: string; attachment: Attachment; error?: string }> => {
+  retryTranscribe: async (id: string, signal?: AbortSignal): Promise<{ text: string; attachment: Attachment; error?: string }> => {
     const res = await fetch(`/api/audio/transcribe/${encodeURIComponent(id)}`, {
       method: 'POST',
       credentials: 'include',
+      signal,
     });
     return parseTranscribe(res);
   },
@@ -117,6 +119,7 @@ export const api = {
   /** Steer a running task mid-flight. `delivered` is false when the text was queued behind the live run instead. */
   messageTask: (id: string, text: string) => call<{ task: Task; delivered: boolean }>('POST', `/api/tasks/${encodeURIComponent(id)}/message`, { text }),
   olderTasks: (before: number, limit = 40) => call<{ tasks: Task[]; has_more: boolean }>('GET', `/api/tasks?before=${before}&limit=${limit}`),
+  olderFiles: (before: string, limit = 40) => call<{ files: FileEntry[]; has_more: boolean }>('GET', `/api/files?before=${encodeURIComponent(before)}&limit=${limit}`),
   moveTaskChannel: (id: string, channelId: string) => call<{ task: Task }>('POST', `/api/tasks/${encodeURIComponent(id)}/channel`, { channel_id: channelId }),
   createTrustRule: (input: { title_pattern: string; destination?: string; channel_id?: string | null }) =>
     call<{ rule: TrustRule }>('POST', '/api/trust-rules', input),
@@ -156,7 +159,7 @@ export const api = {
   deliverableAction: (fileId: string, action: string, payload?: unknown) =>
     call<{ item: Item }>('POST', `/api/deliverables/${encodeURIComponent(fileId)}/action`, { action, payload }),
   /** `Duet.requestApproval(...)` from a dashboard: posts a real approval card, nothing more. */
-  deliverableApproval: (fileId: string, data: { title?: string; summary?: string; action_label?: string }) =>
+  deliverableApproval: (fileId: string, data: { title?: string; summary?: string; action_label?: string; action?: string; destination?: string; recipients?: string[]; draft?: string; content?: string; url?: string }) =>
     call<{ item: Item }>('POST', `/api/deliverables/${encodeURIComponent(fileId)}/approval`, data),
   triggers: () =>
     call<{ webhook_url: string; watch_dir: string | null; meeting_lead_minutes: number; triggers: { id: string; kind: string; last_triggered_at: number | null }[] }>(
@@ -197,8 +200,8 @@ async function loadChannelPage(id: string) {
   }));
   try {
     const page = await api.channelPage(id);
-    mergeItems(page.items);
     if (channelPageSeq.get(id) === seq) {
+      mergeItems(page.items);
       // The channel's own truth, recorded per channel: an exhausted #general must not speak for #taxes.
       setChannelMore(id, page.has_more);
     }
@@ -268,8 +271,10 @@ export async function connect() {
   if (connecting) return;
   clearRetryTimer();
   connecting = true;
+  let eventSeq = 0;
   try {
     const snap = await api.snapshot();
+    eventSeq = snap.event_seq ?? 0;
     connecting = false;
     applySnapshot(snap);
   } catch (e) {
@@ -285,7 +290,7 @@ export async function connect() {
   reportPresence();
   resyncPush();
 
-  const next = new EventSource('/api/events', { withCredentials: true });
+  const next = new EventSource(`/api/events?after=${eventSeq}`, { withCredentials: true });
   es?.close();
   es = next;
   // Every handler checks it still owns `es`: a superseded source must not report connected, apply its events a second
@@ -347,7 +352,7 @@ export async function loadUntil(id: string, maxPages = 20) {
 document.addEventListener('visibilitychange', () => {
   reportPresence();
   // iOS suspends EventSource in the background; reconnect on return.
-  if (document.visibilityState === 'visible' && getState().authed && (!es || es.readyState === EventSource.CLOSED)) {
+  if (document.visibilityState === 'visible' && getState().authed) {
     connect();
   }
 });

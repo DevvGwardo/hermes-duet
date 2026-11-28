@@ -70,6 +70,9 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Typecheck tests
+        run: bun ./node_modules/typescript/bin/tsc -p tsconfig.test.json --noEmit
+
   test-server:
     name: test server (${{ matrix.shard }}/2)
     needs: changes
@@ -100,6 +103,24 @@ jobs:
 
       - name: Server unit tests (shard ${{ matrix.shard }}/2)
         run: bun .github/scripts/run-test-shard.mjs server ${{ matrix.shard }} 2
+
+  test-isolation:
+    name: test isolation
+    needs: changes
+    if: needs.changes.outputs.test_server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Randomized suite
+        run: bun test --randomize --seed=99173
+      - name: Repeated suite
+        run: bun test --rerun-each=2
 
   test-web:
     name: test web
@@ -277,6 +298,7 @@ jobs:
       - changes
       - typecheck
       - test-server
+      - test-isolation
       - test-web
       - test-shared-scripts
       - build
@@ -293,6 +315,7 @@ jobs:
             changes=${{ needs.changes.result }}
             typecheck=${{ needs.typecheck.result }}
             test-server=${{ needs.test-server.result }}
+            test-isolation=${{ needs.test-isolation.result }}
             test-web=${{ needs.test-web.result }}
             test-shared-scripts=${{ needs.test-shared-scripts.result }}
             build=${{ needs.build.result }}

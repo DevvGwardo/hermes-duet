@@ -5,7 +5,7 @@ import { broadcast } from '../bus';
 import { channelLine } from '../channels';
 import { localParts } from '../clock';
 import { config } from '../config';
-import { channels, files, followUps, items, kv, newId, pages, routines, runs, settings, tasks } from '../db';
+import { attachments, channels, files, followUps, items, kv, newId, pages, routines, runs, settings, tasks, tx } from '../db';
 import { UserError } from '../errors';
 import { sleep } from '../exec';
 import { HermesError, type RunEvent, hermes } from '../hermes';
@@ -68,6 +68,7 @@ import {
 // ---------------------------------------------------------------------------
 
 export function enqueue(spec: RunSpec) {
+  spec.originToken ??= crypto.randomUUID();
   const l = lane(spec.sessionId);
   l.queue.push(spec);
   persistQueues();
@@ -133,6 +134,7 @@ async function launch(l: Lane, spec: RunSpec) {
     reuse: [],
     fgTaskId: null,
     steers: [],
+    steerTail: Promise.resolve(),
     leftoverSteer: '',
     lastEventAt: Date.now(),
   };
@@ -183,6 +185,7 @@ async function launchRun(l: Lane, run: ActiveRun, spec: RunSpec) {
         channel: channelLine(channel, spec.sessionId === mainSessionId()),
         connectors: runtime.connectorLines || undefined,
         topicChannels,
+        originToken: spec.originToken,
       }),
       idempotencyKey: (spec.idem ??= `duet-${newId()}`),
     });
@@ -507,9 +510,11 @@ function appendText(run: ActiveRun, delta: string) {
   broadcast({ type: 'delta', item_id: run.assistant.id, text: delta });
   if (Date.now() - run.lastSave > 1000) {
     run.lastSave = Date.now();
-    items.save(run.assistant);
-    run.dirtyMeta = true;
-    saveRunMeta(run);
+    tx(() => {
+      items.save(run.assistant!);
+      run.dirtyMeta = true;
+      saveRunMeta(run);
+    });
   }
 }
 
@@ -529,6 +534,11 @@ function finish(l: Lane, run: ActiveRun, status: 'done' | 'error' | 'stopped', o
     try {
       runs.abandon(run.id, 'finish failed');
     } catch {}
+    if (run.spec.taskId) {
+      try {
+        failTask(run.spec.taskId, 'The run ended but Duet could not finish its handover. Try again from Tasks.', { push: false });
+      } catch {}
+    }
   } finally {
     l.active = null;
     broadcastAgent();
@@ -582,6 +592,7 @@ function finishBody(l: Lane, run: ActiveRun, status: 'done' | 'error' | 'stopped
     // Hermes paused this session after a crash. Unpause it and retry this turn once.
     resolveUnknownFor(spec.sessionId).then((ok) => {
       if (ok) l.queue.unshift({ ...spec, retried: true });
+      else if (spec.taskId) onTaskRunEnd(spec.taskId, run, 'error', error ?? 'Hermes could not unpause this session');
       else if (!spec.quiet) systemNote('Hermes has this conversation paused and I could not unpause it. Try again in a minute.', spec.taskId, channelOfSpec(spec));
       persistQueues();
       broadcastAgent();
@@ -777,7 +788,7 @@ export async function stopPage(id: string) {
   addContextNote(`The user stopped the standing page "${page.title}" (${page.id}) from the app. It no longer refreshes; its files stay in Make.`);
 }
 
-export function startTask(title: string, instructions: string, steps: string[], pageId?: string, channelId?: string, routineId?: string): Task {
+export function startTask(title: string, instructions: string, steps: string[], pageId?: string, channelId?: string, routineId?: string, deferEnqueue = false): Task {
   const now = Date.now();
   const task: Task = {
     id: newId(),
@@ -795,7 +806,7 @@ export function startTask(title: string, instructions: string, steps: string[], 
   };
   const sessionId = `duet-task-${task.id}`;
   putTask(task, sessionId);
-  enqueue({ kind: 'task', sessionId, taskId: task.id, channelId: channels.forTask(task), input: taskPrompt(task, instructions) });
+  if (!deferEnqueue) enqueue({ kind: 'task', sessionId, taskId: task.id, channelId: channels.forTask(task), input: taskPrompt(task, instructions) });
   return task;
 }
 
@@ -862,7 +873,9 @@ async function stopRun(l: Lane, run: ActiveRun): Promise<void> {
   // Run id not yet assigned; launchRun checks stopRequested right after startRun returns.
   if (!run.id) return;
   // Unreachable, refused or too slow: there is nothing left to wait for.
-  if ((await requestStop(run.id)) !== 'stopped') {
+  const how = await requestStop(run.id);
+  if (how !== 'stopped') {
+    run.stopUnconfirmed = how === 'unknown';
     await hydratePendingSteer(run);
     if (!run.finished) finish(l, run, 'stopped');
     return;
@@ -870,6 +883,7 @@ async function stopRun(l: Lane, run: ActiveRun): Promise<void> {
   const deadline = Date.now() + STOP_GRACE_MS;
   while (!run.finished && Date.now() < deadline) await sleep(50);
   if (!run.finished) {
+    run.stopUnconfirmed = true;
     await hydratePendingSteer(run);
     if (!run.finished) finish(l, run, 'stopped');
   }
@@ -912,20 +926,21 @@ function steerRun(run: ActiveRun, sessionId: string, channelId: string, msg: str
   run.steers.push(steer);
   // Persist before sending so a restart mid-request does not drop the message.
   saveRunMeta(run);
-  return hermes
-    .steer(run.id, steer.sent)
-    .then((r) => {
-      if (!r?.accepted) throw new Error('not accepted');
-      return true;
-    })
-    .catch(() => {
-      // Only one path (this fallback or finish() replaying pending_steer) may enqueue the message.
-      if (steer.queued) return false;
-      steer.queued = true;
-      saveRunMeta(run);
-      enqueue({ kind: 'chat', sessionId, channelId, input: msg });
-      return false;
-    });
+  const send = async () => {
+    const r = await hermes.steer(run.id, steer.sent);
+    if (!r?.accepted) throw new Error('not accepted');
+    return true;
+  };
+  const result = run.steerTail.then(send, send);
+  run.steerTail = result.then(() => undefined, () => undefined);
+  return result.catch(() => {
+    // Only one path (this fallback or finish() replaying pending_steer) may enqueue the message.
+    if (steer.queued) return false;
+    steer.queued = true;
+    saveRunMeta(run);
+    enqueue({ kind: 'chat', sessionId, channelId, input: msg });
+    return false;
+  });
 }
 
 /** Steer a running task mid-flight via `hermes.steer`, falling back to a session chat turn on refusal (409 if not live). */
@@ -1008,14 +1023,17 @@ export function runCheckin() {
  * `input` is what the agent receives when it differs from what the thread shows (a brief entry's draft chip).
  * `channelId` is the topic channel the message belongs to; absent means the general thread.
  */
-export function submitUser(text: string, input?: string, channelId?: string, attachmentList?: Attachment[]): Item {
+export function submitUser(text: string, input?: string, channelId?: string, attachmentList?: Attachment[], attachmentIds?: string[]): Item {
   const shown = text.trim();
   if (!shown) throw new Error('empty message');
   const t = input?.trim() || shown;
   const channel = liveChannel(channelId);
-  const item = put(
-    newItem('user', { text: shown, channel_id: channel.id, ...(attachmentList?.length ? { attachments: attachmentList } : {}) }),
-  );
+  const item = newItem('user', { text: shown, channel_id: channel.id, ...(attachmentList?.length ? { attachments: attachmentList } : {}) });
+  tx(() => {
+    items.save(item);
+    if (attachmentIds?.length) attachments.link(attachmentIds, item.id);
+  });
+  broadcast({ type: 'item', item });
   // One lane per channel: the general channel's lane is the main one, so briefs and check-ins stay there.
   const l = lane(channel.session_id);
   for (const c of movedOn(items.pendingCards(channel.id), l.sessionId)) put({ ...c, card: { ...c.card!, status: 'expired', decision: MOVED_ON, decided_at: Date.now() } });
@@ -1034,20 +1052,29 @@ export function submitUser(text: string, input?: string, channelId?: string, att
  * runs alongside whatever the chat is doing. The message stays in the thread, tagged with its task; the main session
  * hears about it on its next turn, and the usual handover card lands when the task finishes.
  */
-export function startUserTask(text: string, channelId?: string, attachmentList?: Attachment[], attachmentNote?: string): { item: Item; task: Task } {
+export function startUserTask(text: string, channelId?: string, attachmentList?: Attachment[], attachmentNote?: string, attachmentIds?: string[]): { item: Item; task: Task } {
   const shown = text.trim();
   if (!shown) throw new Error('empty message');
   const channel = liveChannel(channelId);
   const instructions = userTaskInstructions(shown, items.latest(30, channel.id).items, attachmentNote);
-  const task = startTask(userTaskTitle(shown), instructions, [], undefined, channel.id);
-  const item = put(
-    newItem('user', {
-      text: shown,
-      task_id: task.id,
-      channel_id: channel.id,
-      ...(attachmentList?.length ? { attachments: attachmentList } : {}),
-    }),
-  );
+  const task = startTask(userTaskTitle(shown), instructions, [], undefined, channel.id, undefined, true);
+  const item = newItem('user', {
+    text: shown,
+    task_id: task.id,
+    channel_id: channel.id,
+    ...(attachmentList?.length ? { attachments: attachmentList } : {}),
+  });
+  try {
+    tx(() => {
+      items.save(item);
+      if (attachmentIds?.length) attachments.link(attachmentIds, item.id);
+    });
+  } catch (e) {
+    syncRoutineResult(putTask({ ...task, status: 'cancelled', result: 'Could not attach the uploaded files.' }));
+    throw e;
+  }
+  broadcast({ type: 'item', item });
+  enqueue({ kind: 'task', sessionId: `duet-task-${task.id}`, taskId: task.id, channelId: channels.forTask(task), input: taskPrompt(task, instructions) });
   addContextNote(`The user started a background task themselves: "${task.title}" (${task.id}). It runs separately; its result reaches you when it finishes.`);
   return { item, task };
 }
@@ -1113,6 +1140,8 @@ export function startRoutine(routine: Routine, opts?: { recomputeNext?: boolean 
 export function runRoutineNow(id: string): Routine {
   const routine = routines.get(id);
   if (!routine) throw new UserError('no such routine', 404);
+  const current = routine.last_task_id ? tasks.get(routine.last_task_id) : null;
+  if (current && ['queued', 'running', 'waiting'].includes(current.status)) return routine;
   return startRoutine(routine, { recomputeNext: true });
 }
 
@@ -1214,6 +1243,7 @@ export function recoverOrphans() {
       continue;
     }
     const spec: RunSpec = meta.spec ?? { kind: row.kind as RunKind, sessionId: row.session_id, input: '', taskId: row.task_id };
+    spec.originToken ??= crypto.randomUUID();
     const l = lane(spec.sessionId);
     if (l.active) {
       runs.end(row.id, 'error', 'superseded');
@@ -1251,6 +1281,7 @@ export function recoverOrphans() {
       reuse: resumed ? [] : segments,
       fgTaskId: meta.fgTaskId ?? null,
       steers: Array.isArray(meta.steers) ? meta.steers : [],
+      steerTail: Promise.resolve(),
       leftoverSteer: '',
       lastEventAt: typeof meta.lastEventAt === 'number' ? meta.lastEventAt : Date.now(),
     };

@@ -20,9 +20,29 @@ function apiKey(): string {
 const key = apiKey();
 const SESSION_KEY = config.sessionScope;
 
-function headers(extra: Record<string, string> = {}) {
+function gatewayKey(url: string): string {
+  let target: URL;
+  try {
+    target = new URL(url);
+  } catch {
+    return '';
+  }
+  if (target.origin === new URL(config.hermesUrl).origin) return key;
+  const raw = process.env.DUET_GATEWAY_KEYS?.trim();
+  if (!raw) return '';
+  try {
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    const found = map[url] ?? map[target.origin];
+    return typeof found === 'string' ? found.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function headers(extra: Record<string, string> = {}, url = activeGatewayUrl()) {
+  const credential = gatewayKey(url);
   return {
-    authorization: `Bearer ${key}`,
+    ...(credential ? { authorization: `Bearer ${credential}` } : {}),
     'content-type': 'application/json',
     'x-hermes-session-key': SESSION_KEY,
     ...extra,
@@ -84,6 +104,9 @@ export const gateways = {
     const name = String(input.name ?? '').trim();
     if (!name || name.length > 48) throw new UserError('gateway name must be 1–48 characters');
     const url = normalizeGatewayUrl(input.url);
+    const parsed = new URL(url);
+    const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+    if (parsed.protocol === 'http:' && !local) throw new UserError('remote gateways must use https');
     const { profiles } = readGatewayState();
     if (profiles.some((p) => p.url === url)) throw new UserError('a gateway profile with that URL already exists');
     if (profiles.length >= 12) throw new UserError('maximum of 12 gateway profiles reached');
@@ -94,7 +117,11 @@ export const gateways = {
   },
   select(id: string): { profiles: GatewayProfile[]; active_id: string } {
     const state = readGatewayState();
-    if (!state.profiles.some((p) => p.id === id)) throw new UserError('gateway profile not found', 404);
+    const profile = state.profiles.find((p) => p.id === id);
+    if (!profile) throw new UserError('gateway profile not found', 404);
+    if (profile.id !== DEFAULT_GATEWAY_ID && !gatewayKey(profile.url)) {
+      throw new UserError('configure this gateway key in DUET_GATEWAY_KEYS before selecting it');
+    }
     kv.set('active_gateway_id', id);
     return readGatewayState();
   },
@@ -120,9 +147,10 @@ export const gateways = {
 };
 
 async function req<T>(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<T> {
-  const res = await fetch(`${activeGatewayUrl()}${path}`, {
+  const gateway = activeGatewayUrl();
+  const res = await fetch(`${gateway}${path}`, {
     method,
-    headers: headers(extra),
+    headers: headers(extra, gateway),
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(30_000),
   });
@@ -228,8 +256,9 @@ export const hermes = {
    * Frames are `id: <seq>` + `data: {"event": ...}`; resume with ?last_seq.
    */
   async events(runId: string, lastSeq: number, onEvent: (ev: RunEvent) => void, signal: AbortSignal): Promise<void> {
-    const url = `${activeGatewayUrl()}/v1/runs/${encodeURIComponent(runId)}/events${lastSeq > 0 ? `?last_seq=${lastSeq}` : ''}`;
-    const res = await fetch(url, { headers: { ...headers(), accept: 'text/event-stream' }, signal });
+    const gateway = activeGatewayUrl();
+    const url = `${gateway}/v1/runs/${encodeURIComponent(runId)}/events${lastSeq > 0 ? `?last_seq=${lastSeq}` : ''}`;
+    const res = await fetch(url, { headers: { ...headers({}, gateway), accept: 'text/event-stream' }, signal });
     if (!res.ok || !res.body) throw new HermesError(res.status, `events ${res.status}`);
     const reader = res.body.getReader();
     const dec = new TextDecoder();

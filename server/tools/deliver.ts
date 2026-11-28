@@ -3,7 +3,7 @@ import { basename, extname, join } from 'node:path';
 import type { CardData, FileEntry, Item } from '../../shared/types';
 import { broadcast } from '../bus';
 import { config } from '../config';
-import { files, newId, pages, tasks, tx } from '../db';
+import { files, newId, pages, searchIndex, tasks, tx } from '../db';
 import { deliverySource } from '../delivery';
 import { type ActiveRun, type Origin, channelOfSpec, newItem, put, putPage, saveRunMeta } from '../runs/state';
 
@@ -109,7 +109,10 @@ export function deliverFile(a: { path: string; title: string; summary?: string }
     // version the file table has already replaced.
     tx(() => {
       files.add(entry, dest);
-      if (version) putPage({ ...version, file_id: id, refreshed_at: entry.created_at });
+      if (version) {
+        if (current) searchIndex.remove(current.entry.id);
+        putPage({ ...version, file_id: id, refreshed_at: entry.created_at });
+      }
     });
   } catch (e) {
     rmSync(dir, { recursive: true, force: true });

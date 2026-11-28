@@ -30,6 +30,7 @@ interface State {
   /** User-defined recurring routines, soonest next run first. */
   routines: Routine[];
   files: FileEntry[];
+  hasMoreFiles: boolean;
   /** Standing pages, pinned at the top of Make. */
   pages: Page[];
   /** Topic channels, newest activity first. */
@@ -60,6 +61,7 @@ let state: State = {
   hasMoreTasks: false,
   routines: [],
   files: [],
+  hasMoreFiles: false,
   pages: [],
   channels: [],
   channelId: null,
@@ -102,6 +104,7 @@ function upsert<T extends { id: string }>(list: T[], value: T, sort?: (a: T, b: 
 }
 
 const byCreated = (a: { created_at: number }, b: { created_at: number }) => a.created_at - b.created_at;
+const byCreatedDesc = (a: { created_at: number }, b: { created_at: number }) => b.created_at - a.created_at;
 const byUpdatedDesc = (a: { updated_at: number }, b: { updated_at: number }) => b.updated_at - a.updated_at;
 /** Soonest next run first; a routine with no next run (paused before its first save) sorts last. */
 const byNextRun = (a: Routine, b: Routine) => (a.next_run ?? Infinity) - (b.next_run ?? Infinity);
@@ -123,16 +126,20 @@ export function applySnapshot(s: Snapshot) {
     const hasMoreBy: Record<string, boolean> = {};
     for (const c of channels) hasMoreBy[c.id] = s.has_more;
     if (!channels.length) hasMoreBy[''] = s.has_more;
+    const itemIds = new Set(s.items.map((i) => i.id));
+    const taskIds = new Set(s.tasks.map((t) => t.id));
+    const fileIds = new Set(s.files.map((f) => f.id));
     return {
       ready: true,
       authed: true,
-      items: s.items,
+      items: [...s.items, ...current.items.filter((i) => !itemIds.has(i.id))].sort(byCreated),
       hasMoreBy,
       pending: s.pending,
-      tasks: s.tasks.sort(byUpdatedDesc),
+      tasks: [...s.tasks, ...current.tasks.filter((t) => !taskIds.has(t.id))].sort(byUpdatedDesc),
       hasMoreTasks: !!s.has_more_tasks,
       routines: (s.routines ?? []).sort(byNextRun),
-      files: s.files,
+      files: [...s.files, ...current.files.filter((f) => !fileIds.has(f.id))].sort(byCreatedDesc),
+      hasMoreFiles: !!s.has_more_files,
       pages: s.pages ?? [],
       channels,
       channelId,
@@ -149,10 +156,10 @@ export function applySnapshot(s: Snapshot) {
 }
 
 export function appendOlderTasks(older: Task[], hasMore: boolean) {
-  setState((s) => ({
-    tasks: [...s.tasks, ...older.filter((o) => !s.tasks.some((t) => t.id === o.id))].sort(byUpdatedDesc),
-    hasMoreTasks: hasMore,
-  }));
+  setState((s) => {
+    const seen = new Set(s.tasks.map((t) => t.id));
+    return { tasks: [...s.tasks, ...older.filter((o) => !seen.has(o.id))].sort(byUpdatedDesc), hasMoreTasks: hasMore };
+  });
 }
 
 /** The paging key for the thread the Chat tab is showing ('' when there are no channels). */
@@ -175,7 +182,10 @@ export function channelItems(s: State): Item[] {
 }
 
 export function prependItems(older: Item[], channelId: string, hasMore: boolean) {
-  setState((s) => ({ items: [...older.filter((o) => !s.items.some((i) => i.id === o.id)), ...s.items].sort(byCreated), hasMoreBy: { ...s.hasMoreBy, [channelId]: hasMore } }));
+  setState((s) => {
+    const seen = new Set(s.items.map((i) => i.id));
+    return { items: [...older.filter((o) => !seen.has(o.id)), ...s.items].sort(byCreated), hasMoreBy: { ...s.hasMoreBy, [channelId]: hasMore } };
+  });
 }
 
 /** Record a channel page's has_more (openChannel) without folding items twice. */
@@ -185,7 +195,17 @@ export function setChannelMore(channelId: string, hasMore: boolean) {
 
 /** Fold a freshly fetched channel page into the loaded items, leaving everything else alone. */
 export function mergeItems(page: Item[]) {
-  setState((s) => ({ items: [...s.items.filter((i) => !page.some((p) => p.id === i.id)), ...page].sort(byCreated) }));
+  setState((s) => {
+    const incoming = new Set(page.map((p) => p.id));
+    return { items: [...s.items.filter((i) => !incoming.has(i.id)), ...page].sort(byCreated) };
+  });
+}
+
+export function appendOlderFiles(older: FileEntry[], hasMore: boolean) {
+  setState((s) => {
+    const seen = new Set(s.files.map((f) => f.id));
+    return { files: [...s.files, ...older.filter((f) => !seen.has(f.id))], hasMoreFiles: hasMore };
+  });
 }
 
 export function applyEvent(ev: ServerEvent) {

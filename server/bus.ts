@@ -3,9 +3,19 @@ import type { ServerEvent } from '../shared/types';
 type Sink = (chunk: string) => void;
 const sinks = new Set<Sink>();
 const enc = new TextEncoder();
+const HISTORY_MAX = 500;
+let lastSeq = 0;
+const history: { id: number; chunk: string }[] = [];
+
+export function currentEventSeq() {
+  return lastSeq;
+}
 
 export function broadcast(ev: ServerEvent) {
-  const chunk = `data: ${JSON.stringify(ev)}\n\n`;
+  const id = ++lastSeq;
+  const chunk = `id: ${id}\ndata: ${JSON.stringify(ev)}\n\n`;
+  history.push({ id, chunk });
+  if (history.length > HISTORY_MAX) history.splice(0, history.length - HISTORY_MAX);
   for (const s of sinks) s(chunk);
 }
 
@@ -52,6 +62,8 @@ export function sseResponse(req: Request): Response {
         }
       };
       sinks.add(sink);
+      const after = Number(new URL(req.url).searchParams.get('after') || '0');
+      if (after > 0) for (const entry of history) if (entry.id > after) sink(entry.chunk);
       sink(`retry: 3000\n\ndata: ${JSON.stringify({ type: 'hello', at: Date.now() })}\n\n`);
       if (req.signal.aborted || !sinks.has(sink)) {
         cleanup(ctrl);

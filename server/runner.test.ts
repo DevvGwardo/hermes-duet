@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, spyOn, test } from 'bun:test';
+import { beforeEach, expect, spyOn, test } from 'bun:test';
 import webpush from './webpush';
 import type { Attachment, FileEntry, Item, Page, Routine, Task } from '../shared/types';
 import * as browser from './browser';
@@ -10,10 +10,24 @@ import { channels, db, files, items, kv, newId, routines, runs, settings, tasks 
 import { HermesError, hermes } from './hermes';
 import { saveSubscription } from './push';
 import { GENERAL_CHANNEL } from './schema';
-import { actOnCard, agentState, briefDedupeAllowed, cancelTask, confirmTask, deliverableAction, deliverableApproval, executeTool, mainSessionId, mediaPaths, pageRefreshing, recoverOrphans, removeRoutine, reopenTask, runRoutineNow, saveRoutine, settleHermesAsk, startRoutine, startUserTask, steerTask, stopMain, submitSystem, submitUser, __resetBriefDedupe } from './runner';
+import { lanes, runtime } from './runs/state';
+import { actOnCard, activeRuns, agentState, briefDedupeAllowed, cancelTask, confirmTask, deliverableAction, deliverableApproval, executeTool, mainSessionId, mediaPaths, pageRefreshing, recoverOrphans, removeRoutine, reopenTask, runRoutineNow, saveRoutine, settleHermesAsk, startRoutine, startUserTask, steerTask, stopMain, submitSystem, submitUser, __resetBriefDedupe } from './runner';
 
 // Tests must never trigger real Hermes gateway turns unless explicitly stubbed
 hermes.hasKey = () => false;
+
+beforeEach(() => {
+  for (const lane of lanes.values()) lane.active?.abort.abort();
+  lanes.clear();
+  if (runtime.briefTimer) clearTimeout(runtime.briefTimer);
+  if (runtime.agentTimer) clearTimeout(runtime.agentTimer);
+  runtime.briefTimer = null;
+  runtime.agentTimer = null;
+  runtime.hermesStatus = 'ok';
+  runtime.offlineNoted = false;
+  for (const table of ['runs', 'tasks', 'items', 'routines', 'pages', 'follow_ups', 'trust_rules', 'attachments']) db.query(`DELETE FROM ${table}`).run();
+  for (const key of ['queues', 'context_notes', 'brief_last_date', 'checkin_last_slot', 'push_held', 'last_tool_call_at']) kv.set(key, key === 'queues' || key === 'context_notes' ? [] : key === 'push_held' ? [] : '');
+});
 
 const task = (status: Task['status']): Task => ({
   id: newId(),
@@ -233,7 +247,7 @@ test('a chat turn in a topic channel carries that channel\'s waiting-cards note'
   // The note tells the agent which of its cards are still tappable, so a reply that settles one in words also takes
   // it down. `waitingNote` already scopes to the run's own session; gating it on the main lane dropped it for every
   // channel, leaving approvals from #taxes tappable days later.
-  const ch = channels.create({ name: 'taxes' });
+  const ch = channels.create({ name: `taxes-${newId().slice(-4)}` });
   items.save({
     id: newId(),
     kind: 'card',
@@ -247,7 +261,7 @@ test('a chat turn in a topic channel carries that channel\'s waiting-cards note'
     hasKey: () => true,
     startRun: async (a: any) => {
       inputs.push(a.input);
-      return { run_id: `r-ch-${inputs.length}`, status: 'running' };
+      return { run_id: `r-ch-${newId()}-${inputs.length}`, status: 'running' };
     },
     // Finish the turn straight away so the lane frees and the test does not leave a run behind.
     events: async (_id: string, _seq: number, on: any) => {
@@ -257,9 +271,10 @@ test('a chat turn in a topic channel carries that channel\'s waiting-cards note'
   });
   try {
     submitUser('hold off on that, I will call them', undefined, ch.id);
-    await until(() => inputs.length > 0);
-    expect(inputs[0]).toContain('Cards of yours still waiting');
-    expect(inputs[0]).toContain('Send the invoice');
+    await until(() => inputs.some((i) => i.includes('hold off on that')));
+    const input = inputs.find((i) => i.includes('hold off on that'));
+    expect(input).toContain('Cards of yours still waiting');
+    expect(input).toContain('Send the invoice');
   } finally {
     restore();
     await stopMain();
@@ -268,7 +283,7 @@ test('a chat turn in a topic channel carries that channel\'s waiting-cards note'
 
 test('a stop Hermes refuses (404) still frees the lane right away', async () => {
   const restore = stubHermes({
-    ...silentRun('r-stop-404'),
+    ...silentRun(`r-stop-404-${newId()}`),
     stop: async () => {
       throw new HermesError(404, 'no such run');
     },
@@ -285,7 +300,7 @@ test('a stop Hermes refuses (404) still frees the lane right away', async () => 
 });
 
 test('a stop Hermes accepts but never confirms still frees the lane within the grace', async () => {
-  const restore = stubHermes({ ...silentRun('r-stop-silent'), stop: async () => ({}) });
+  const restore = stubHermes({ ...silentRun(`r-stop-silent-${newId()}`), stop: async () => ({}) });
   try {
     const { task } = startUserTask('build the other deck');
     await until(() => agentState().background_running === 1);
@@ -342,7 +357,9 @@ test('an explicit task_id still files the card on that task while another turn r
   const b = startUserTask('other task').task;
   try {
     await until(() => agentState().background_running === 2);
-    await executeTool('request_approval', { title: 'Send the deck', summary: 'x', task_id: a.id });
+    const token = activeRuns().find((r) => r.spec.taskId === a.id)?.spec.originToken;
+    expect(token).toBeTruthy();
+    await executeTool('request_approval', { title: 'Send the deck', summary: 'x', task_id: a.id, origin_token: token });
     const card = items.pendingCards().find((i) => i.card?.title === 'Send the deck');
     expect(card?.card!.task_id).toBe(a.id);
     expect(card?.task_id).toBe(a.id);
@@ -364,11 +381,16 @@ test('"main" answers an ambiguous call from the main conversation', async () => 
   const b = startUserTask('another task').task;
   try {
     await until(() => agentState().background_running === 2);
-    await executeTool('request_approval', { title: 'Chat card', summary: 'x', task_id: 'main' });
+    submitUser('main conversation turn');
+    await until(() => activeRuns().some((r) => r.spec.sessionId === mainSessionId()));
+    const token = activeRuns().find((r) => r.spec.sessionId === mainSessionId())?.spec.originToken;
+    expect(token).toBeTruthy();
+    await executeTool('request_approval', { title: 'Chat card', summary: 'x', task_id: 'main', origin_token: token });
     const card = items.pendingCards().find((i) => i.card?.title === 'Chat card');
     expect(card?.task_id).toBeNull();
     expect(card?.card!.session_id).toBe(mainSessionId());
   } finally {
+    await stopMain().catch(() => {});
     await cancelTask(a.id).catch(() => {});
     await cancelTask(b.id).catch(() => {});
     restore();
@@ -393,7 +415,7 @@ test('a steer a restart interrupted is replayed into a new turn, not lost', asyn
     hasKey: () => true,
     startRun: async (a: any) => {
       inputs.push(String(a.input));
-      return { run_id: `r-rec-${++runsSoFar}`, status: 'running' };
+      return { run_id: `r-rec-${newId()}-${++runsSoFar}`, status: 'running' };
     },
     events: async (_id: string, _seq: number, on: (ev: any) => void, signal: AbortSignal) => {
       if (first) {
@@ -409,7 +431,7 @@ test('a steer a restart interrupted is replayed into a new turn, not lost', asyn
   });
   try {
     const sessionId = mainSessionId();
-    runs.start('r-orphan-steer', 'chat', sessionId, null, {
+    runs.start(`r-orphan-steer-${newId()}`, 'chat', sessionId, null, {
       spec: { kind: 'chat', sessionId, input: 'original turn' },
       activityId: null,
       steers: [{ sent: 'rework the deck', raw: 'rework the deck' }],
@@ -436,7 +458,7 @@ test('a resumed run continues the message it was writing instead of duplicating 
   let first = true;
   const restore = stubHermes({
     hasKey: () => true,
-    startRun: async () => ({ run_id: 'r-rec-seg', status: 'running' }),
+    startRun: async () => ({ run_id: `r-rec-seg-${newId()}`, status: 'running' }),
     events: async (_id: string, _seq: number, on: (ev: any) => void, signal: AbortSignal) => {
       if (first) {
         first = false;
@@ -453,17 +475,18 @@ test('a resumed run continues the message it was writing instead of duplicating 
   try {
     await stopMain().catch(() => {});
     const sessionId = mainSessionId();
+    const orphanRunId = `r-orphan-seg-${newId()}`;
     const seg = items.save({
       id: newId(),
       kind: 'assistant',
-      run_id: 'r-orphan-seg',
+      run_id: orphanRunId,
       channel_id: GENERAL_CHANNEL,
       created_at: Date.now(),
       updated_at: Date.now(),
       text: 'Hello world',
       streaming: true,
     });
-    runs.start('r-orphan-seg', 'chat', sessionId, null, {
+    runs.start(orphanRunId, 'chat', sessionId, null, {
       spec: { kind: 'chat', sessionId, input: 'say hello' },
       activityId: null,
       steers: [],
@@ -485,8 +508,9 @@ test('a stop tapped before the run id arrives is honoured once it does', async (
   let release: (v: { run_id: string; status: string }) => void = () => {};
   const started = new Promise<{ run_id: string; status: string }>((r) => (release = r));
   const stopped: string[] = [];
+  const earlyRunId = `r-stop-early-${newId()}`;
   const restore = stubHermes({
-    ...silentRun('r-stop-early'),
+    ...silentRun(earlyRunId),
     startRun: () => started,
     stop: async (id: string) => {
       stopped.push(id);
@@ -500,9 +524,9 @@ test('a stop tapped before the run id arrives is honoured once it does', async (
     await stopMain();
     expect(stopped).toEqual([]);
 
-    release({ run_id: 'r-stop-early', status: 'running' });
+    release({ run_id: earlyRunId, status: 'running' });
     await until(() => stopped.length === 1);
-    expect(stopped).toEqual(['r-stop-early']);
+    expect(stopped).toEqual([earlyRunId]);
     // Hermes sends no terminal event for a run it was told to stop, so the lane is released on our own clock.
     await until(() => agentState().busy === false, 4000);
     expect(agentState().busy).toBe(false);
@@ -555,8 +579,9 @@ test('update_task for other statuses leaves agent_done_at alone', async () => {
 // Steering goes to the task's live run through hermes.steer, with task attribution on the text.
 test('steerTask delivers to the live run', async () => {
   const steered: { id: string; text: string }[] = [];
+  const liveRunId = `r-steer-live-${newId()}`;
   const restore = stubHermes({
-    ...silentRun('r-steer-live'),
+    ...silentRun(liveRunId),
     steer: async (id: string, text: string) => {
       steered.push({ id, text });
       return { accepted: true };
@@ -571,7 +596,7 @@ test('steerTask delivers to the live run', async () => {
     const r = await steerTask(task.id, 'use blue for the headings');
     expect(r.delivered).toBe(true);
     expect(steered).toHaveLength(1);
-    expect(steered[0]!.id).toBe('r-steer-live');
+    expect(steered[0]!.id).toBe(liveRunId);
     expect(steered[0]!.text).toContain('use blue for the headings');
   } finally {
     await cancelTask(task.id).catch(() => {});
@@ -582,7 +607,7 @@ test('steerTask delivers to the live run', async () => {
 // A steer Hermes refuses is queued as its own turn in the task's session — same conversation, never sent twice.
 test('a refused steer is queued, not lost', async () => {
   const restore = stubHermes({
-    ...silentRun('r-steer-queued'),
+    ...silentRun(`r-steer-queued-${newId()}`),
     steer: async () => {
       throw new HermesError(502, 'gateway hiccup');
     },
@@ -735,7 +760,7 @@ test('launchRun preserves context_notes appended concurrently while startRun awa
         notes.push('concurrent-note-during-start');
         kv.set('context_notes', notes);
       }
-      return { run_id: `r-notes-${startedInputs.length}`, status: 'running' };
+      return { run_id: `r-notes-${newId()}-${startedInputs.length}`, status: 'running' };
     },
     events: async (_id: string, _seq: number, on: any) => {
       on({ event: 'run.completed', seq: 1 });
@@ -780,7 +805,7 @@ test('recoverOrphans restores cards/briefs counts, joins multi-segment text, and
 
   const restore = stubHermes({
     hasKey: () => true,
-    startRun: async () => ({ run_id: 'r-unused', status: 'running' }),
+    startRun: async () => ({ run_id: `r-unused-${newId()}`, status: 'running' }),
     events: async (_id: string, seq: number, on: any) => {
       if (seq === 5) {
         on({ event: 'message.delta', delta: ' delta-6', seq: 6 });
@@ -865,15 +890,16 @@ test('stopRun sets stopRequested immediately, refuses steers while stopping, and
   let releaseStop: () => void = () => {};
   const stopGate = new Promise<void>((r) => (releaseStop = r));
   let runSeq = 0;
+  const runPrefix = newId();
 
   const restore = stubHermes({
     hasKey: () => true,
     startRun: async (a: any) => {
       inputs.push(String(a.input));
-      return { run_id: `r-stop-race-${++runSeq}`, status: 'running' };
+      return { run_id: `r-stop-race-${runPrefix}-${++runSeq}`, status: 'running' };
     },
     events: async (id: string, _seq: number, on: any, signal: AbortSignal) => {
-      if (id !== 'r-stop-race-1') {
+      if (id !== `r-stop-race-${runPrefix}-1`) {
         on({ event: 'run.completed', seq: 1 });
         return;
       }
@@ -921,7 +947,7 @@ test('steerTask rejects with 409 while task stop is already in flight', async ()
   let releaseStop: () => void = () => {};
   const stopGate = new Promise<void>((r) => (releaseStop = r));
   const restore = stubHermes({
-    ...silentRun('r-steer-stopping'),
+    ...silentRun(`r-steer-stopping-${newId()}`),
     stop: async () => {
       await stopGate;
       throw new HermesError(404, 'no such run');
@@ -942,13 +968,34 @@ test('steerTask rejects with 409 while task stop is already in flight', async ()
   }
 });
 
+test('a verified origin token prevents a restricted channel from selecting an unrestricted destination', async () => {
+  const ch = channels.create({ name: `restricted-${newId().slice(-4)}`, allowed_tools: ['post_card'] });
+  const restore = stubHermes({ ...manyRuns(), stop: async () => { throw new HermesError(404, 'no such run'); } });
+  const { task } = startUserTask('parallel work');
+  try {
+    submitUser('restricted channel turn', undefined, ch.id);
+    await until(() => activeRuns().some((r) => r.spec.channelId === ch.id) && agentState().background_running === 1);
+    const token = activeRuns().find((r) => r.spec.channelId === ch.id)?.spec.originToken;
+    expect(token).toBeTruthy();
+    await expect(executeTool('notify', { title: 'Ping', body: 'x', task_id: 'main', origin_token: token })).rejects.toThrow(/disabled in channel/);
+    const allowed = await executeTool('post_card', { type: 'note', title: 'Allowed', body: 'x', task_id: 'main', origin_token: token });
+    expect(allowed).toContain('Card ');
+  } finally {
+    lanes.get(ch.session_id)?.active?.abort.abort();
+    lanes.delete(ch.session_id);
+    await stopMain().catch(() => {});
+    await cancelTask(task.id).catch(() => {});
+    restore();
+  }
+});
+
 test('ambiguousOrigin names topic channels cleanly and explicit channel:<id> disambiguates tools', async () => {
   const ch = channels.create({ name: `legal-${newId().slice(-4)}` });
   let count = 0;
   const resolvers = new Map<string, () => void>();
   const restore = stubHermes({
     hasKey: () => true,
-    startRun: async () => ({ run_id: `r-ambig-${++count}`, status: 'running' }),
+    startRun: async () => ({ run_id: `r-ambig-${newId()}-${++count}`, status: 'running' }),
     events: async (id: string, _seq: number, on: any, signal: AbortSignal) => {
       await new Promise<void>((resolve) => {
         let settled = false;
@@ -975,10 +1022,13 @@ test('ambiguousOrigin names topic channels cleanly and explicit channel:<id> dis
     expect(err.message).toContain(`channel #${ch.name} (${ch.id})`);
     expect(err.message).toContain(`"channel:${ch.id}"`);
 
+    const token = activeRuns().find((r) => r.spec.channelId === ch.id)?.spec.originToken;
+    expect(token).toBeTruthy();
     const msg = await executeTool('post_brief', {
       title: 'Channel brief',
       entries: [{ title: 'Review clause' }],
       task_id: `channel:${ch.id}`,
+      origin_token: token,
     });
     expect(msg).toContain('Brief card');
     const card = items.latest(20, ch.id).items.find((i) => i.card?.type === 'brief' && i.card.title.includes('Channel brief'));
@@ -987,7 +1037,7 @@ test('ambiguousOrigin names topic channels cleanly and explicit channel:<id> dis
     // Archived channel:<id> must be refused cleanly.
     const arch = channels.create({ name: `dead-${newId().slice(-4)}` });
     channels.archive(arch.id);
-    await expect(executeTool('notify', { title: 'Ping', body: 'x', task_id: `channel:${arch.id}` })).rejects.toThrow(/No Hermes Duet channel/);
+    await expect(executeTool('notify', { title: 'Ping', body: 'x', task_id: `channel:${arch.id}` })).rejects.toThrow(/origin_token/);
   } finally {
     await cancelTask(task.id).catch(() => {});
     for (const completeRun of resolvers.values()) completeRun();
@@ -1008,7 +1058,7 @@ test('interrupted done task delegates to onTaskRunEnd and syncs routine.last_res
   let seq = 0;
   const restore = stubHermes({
     hasKey: () => true,
-    startRun: async () => ({ run_id: `r-intr-${++seq}`, status: 'running' }),
+    startRun: async () => ({ run_id: `r-intr-${newId()}-${++seq}`, status: 'running' }),
     events: async (_id: string, _seq: number, _on: any, signal: AbortSignal) => {
       await new Promise<void>((resolve) => {
         triggerDrop = resolve;
@@ -1107,7 +1157,7 @@ test('settlePayment passes merchant_url to browser.fillCard and handles issued-b
     hasKey: () => true,
     startRun: async (a: any) => {
       startedInputs.push(String(a.input));
-      return { run_id: `r-pay-${startedInputs.length}`, status: 'running' };
+      return { run_id: `r-pay-${newId()}-${startedInputs.length}`, status: 'running' };
     },
     events: async (_id: string, _seq: number, on: any) => {
       on({ event: 'run.completed', seq: 1 });
@@ -1196,7 +1246,7 @@ test('mediaPaths extracts Windows drive paths and POSIX paths cleanly, and consu
   let attempts = 0;
   const restore = stubHermes({
     hasKey: () => true,
-    startRun: async () => ({ run_id: 'r-stream-err', status: 'running' }),
+    startRun: async () => ({ run_id: `r-stream-err-${newId()}`, status: 'running' }),
     events: async (_id: string, _seq: number, on: any) => {
       attempts++;
       if (attempts === 1) throw new Error('socket hangup');
@@ -1283,6 +1333,8 @@ test('archived channels are refused everywhere, deliverable actions follow file.
   const preAdvanced = { ...reAdded, next_run: Date.now() + 9_876_000 };
   const schedStarted = startRoutine(preAdvanced);
   expect(schedStarted.next_run).toBe(preAdvanced.next_run);
+  const priorTask = schedStarted.last_task_id ? tasks.get(schedStarted.last_task_id) : null;
+  if (priorTask) tasks.save({ ...priorTask, status: 'done' });
   const manualStarted = runRoutineNow(rWithChannel.id);
   expect(manualStarted.next_run).not.toBe(preAdvanced.next_run);
   expect(manualStarted.next_run!).toBeGreaterThan(Date.now());

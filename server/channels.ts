@@ -56,16 +56,25 @@ export function cleanAllowedTools(raw: unknown): string[] | null {
  * "Taxes 2026!" → "taxes-2026". Accents are folded rather than dropped so "Cuánto" and "Cuanto" do not end up as
  * two channels that look identical in the list.
  */
+function slugHash(value: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36).slice(-7).padStart(7, '0');
+}
+
 export function slugFor(name: string): string {
-  const slug = name
+  const full = name
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, SLUG_MAX)
-    .replace(/-+$/g, '');
-  return slug || 'channel';
+    .replace(/^-+|-+$/g, '');
+  if (!full) return 'channel';
+  if (full.length <= SLUG_MAX) return full;
+  return `${full.slice(0, SLUG_MAX - 8)}-${slugHash(full)}`;
 }
 
 /** Validate what comes off the wire before it becomes a channel row. */

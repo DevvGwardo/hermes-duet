@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { CARD_TTL_MS, cardExpired, issueCard, money, parseIssuedCard, paymentCard, paymentDecision, paymentInput, paymentPrompt, providerFromEnv } from './payments';
+import { CARD_TTL_MS, cardExpired, issueCard, minorUnitDigits, money, parseIssuedCard, paymentCard, paymentDecision, paymentInput, paymentPrompt, providerFromEnv } from './payments';
 
 const ITEMS = [
   { title: 'Sleeper ticket', price_cents: 2450 },
@@ -8,6 +8,15 @@ const ITEMS = [
 
 const CHECKOUT = 'https://shop.amtrak.com/checkout';
 const payArgs = (extra: Record<string, unknown> = {}) => ({ merchant: 'Amtrak', merchant_url: CHECKOUT, amount_cents: 3150, items: ITEMS, ...extra });
+
+describe('currency minor units', () => {
+  test('formats zero- and three-decimal currencies without changing provider minor units', () => {
+    expect(minorUnitDigits('JPY')).toBe(0);
+    expect(minorUnitDigits('KWD')).toBe(3);
+    expect(money(3150, 'JPY')).toBe('¥3,150');
+    expect(money(3150, 'KWD')).toContain('3.150');
+  });
+});
 
 describe('paymentInput', () => {
   test('totals the receipt and accepts a matching amount', () => {
@@ -66,6 +75,12 @@ describe('paymentInput', () => {
     expect(() => paymentInput({ merchant: 'X', items, merchant_url: 'javascript:alert(1)' })).toThrow(/http\(s\)/);
     expect(() => paymentInput({ merchant: 'X', items, merchant_url: 'file:///etc/passwd' })).toThrow(/http\(s\)/);
     expect(() => paymentInput({ merchant: 'X', items, merchant_url: 'data:text/html,<h1>x</h1>' })).toThrow(/http\(s\)/);
+  });
+
+  test('remote cleartext checkout URLs are refused', () => {
+    const items = [{ title: 'a', price_cents: 1 }];
+    expect(() => paymentInput({ merchant: 'X', items, merchant_url: 'http://shop.example.com/pay' })).toThrow(/https/);
+    expect(() => paymentInput({ merchant: 'X', items, merchant_url: 'http://localhost:3000/pay' })).not.toThrow();
   });
 
   test('relative URLs and URLs with no host are refused', () => {
@@ -137,6 +152,13 @@ describe('paymentPrompt', () => {
     const p = paymentPrompt(card, 'card-1', { approved: true });
     expect(p).toContain('authorized spending up to $31.50');
     expect(p).toContain('request_payment for the difference');
+  });
+
+  test('a promised provider card fails closed when no card was issued', () => {
+    const card = paymentCard(paymentInput(payArgs()), { cardProvider: 'privacy' });
+    const p = paymentPrompt(card, 'card-fail', { approved: true });
+    expect(p).toContain('PAYMENT NOT COMPLETED');
+    expect(p).not.toContain('authorized spending up to');
   });
 
   test('approval with issued card when browser fill failed tells agent not to proceed without digits', () => {

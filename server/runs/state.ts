@@ -40,6 +40,8 @@ export interface RunSpec {
    * Duet never learned: unstoppable, untracked, but still able to post cards.
    */
   idem?: string;
+  /** Per-run capability used to verify the calling session for channel tool restrictions. */
+  originToken?: string;
 }
 
 export interface ActiveRun {
@@ -71,6 +73,8 @@ export interface ActiveRun {
   fgTaskId: string | null;
   /** Chat messages steered into this run, matched against `pending_steer` when it ends. */
   steers: Steer[];
+  /** Serializes steer POSTs so fallback enqueueing cannot reverse user instruction order. */
+  steerTail: Promise<void>;
   /** `pending_steer` from the terminal event or status: steer text Hermes never delivered, left for us to replay. */
   leftoverSteer: string;
   /** When the run last sent an event (keepalives don't count), for the hung-run watchdog. */
@@ -139,7 +143,8 @@ export function liveChannelId(channelId?: string | null): string {
  * channel it was started from; everything else (briefs, check-ins, chat) says which channel it is.
  */
 export function channelOfSpec(spec: RunSpec): string {
-  return liveChannelId(spec.channelId ?? channels.forTask(spec.taskId ? tasks.get(spec.taskId) : null));
+  if (spec.taskId) return channels.forTask(tasks.get(spec.taskId));
+  return liveChannelId(spec.channelId);
 }
 
 /** Resolve a channel that still exists and is not archived. */
@@ -352,10 +357,7 @@ export function saveRunMeta(run: ActiveRun) {
 }
 
 export function segmentsOf(runId: string): Item[] {
-  return items
-    .latest(400)
-    .items.filter((i) => i.run_id === runId && i.kind === 'assistant')
-    .sort((a, b) => a.created_at - b.created_at);
+  return items.assistantSegments(runId);
 }
 
 /** The page's latest refresh is still queued, running or waiting on the user. */

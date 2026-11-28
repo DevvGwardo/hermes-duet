@@ -44,40 +44,37 @@ import { matchingTrustRule } from '../trust';
 import { backgroundTask, deliverFile, pageOf, postCard } from './deliver';
 
 /** Work out which session a tool call came from. */
-async function originOf(tool: string, taskId: unknown): Promise<Origin> {
-  const explicit = typeof taskId === 'string' ? taskId.trim() : '';
-  // "main" is how a turn in the main conversation answers the ambiguity error below when background work is running.
+async function originOf(tool: string, args: Record<string, unknown>): Promise<Origin> {
+  const token = typeof args.origin_token === 'string' ? args.origin_token.trim() : '';
+  const act = activeRuns();
+  if (token) {
+    const verified = act.find((r) => r.spec.originToken && r.spec.originToken === token);
+    if (!verified) throw new Error('invalid or expired Duet origin token; pass the token from this run’s standing instructions');
+    return originOfRun(verified);
+  }
+  // With one live run the caller is unambiguous even if the model omits its token. With several, require the
+  // per-run capability instead of trusting a caller-selected destination such as task_id="main".
+  if (act.length === 1) return originOfRun(act[0]);
+  if (act.length > 1) throw ambiguousOrigin(tool, act);
+  // Direct local/CLI calls and older run metadata have no live caller to verify. Keep the explicit destination
+  // fallback for compatibility; production MCP calls always have an active run.
+  const explicit = typeof args.task_id === 'string' ? args.task_id.trim() : '';
   if (explicit === MAIN_ORIGIN) return mainOrigin();
   if (explicit.startsWith(CHANNEL_ORIGIN_PREFIX)) {
     const cid = explicit.slice(CHANNEL_ORIGIN_PREFIX.length).trim();
     const ch = cid ? channels.get(cid) : null;
-    if (!ch || ch.archived_at != null) {
-      throw new Error(`No Hermes Duet channel ${cid || explicit}, so nothing was posted. Check the channel id, or pass "main" for the main conversation.`);
-    }
-    const run = lanes.get(ch.session_id)?.active ?? undefined;
-    return { sessionId: ch.session_id, taskId: null, channelId: ch.id, run };
+    if (!ch || ch.archived_at != null) throw new Error(`No Hermes Duet channel ${cid || explicit}, so nothing was posted. Check the channel id, or pass "main" for the main conversation.`);
+    return { sessionId: ch.session_id, taskId: null, channelId: ch.id, run: undefined };
   }
   if (explicit) {
     const sid = tasks.sessionOf(explicit);
     if (!sid) throw new Error(`No Hermes Duet task ${explicit}, so nothing was posted. Check the id in your instructions, or pass "main" for the main conversation.`);
-    const run = lanes.get(sid)?.active ?? undefined;
-    return { sessionId: sid, taskId: explicit, channelId: channels.forTask(tasks.get(explicit)), run };
+    return { sessionId: sid, taskId: explicit, channelId: channels.forTask(tasks.get(explicit)), run: undefined };
   }
-  // With one run (or none) there is nothing to guess. With several, the run that just started this tool has it in its
-  // step list once that event lands, so give it a moment; if two runs are using the same tool, refuse rather than
-  // pick — a card or a file filed under the wrong task can't be fixed by the user afterwards.
-  for (let i = 0; i < 8; i++) {
-    const act = activeRuns();
-    if (act.length <= 1) break;
-    const hits = act.filter((r) => r.steps.some((s) => s.status === 'running' && s.name.endsWith(tool)));
-    if (hits.length === 1) return originOfRun(hits[0]);
-    if (hits.length > 1) throw ambiguousOrigin(tool, hits);
-    await sleep(100);
-  }
-  const act = activeRuns();
-  if (act.length > 1) throw ambiguousOrigin(tool, act);
-  return act.length ? originOfRun(act[0]) : mainOrigin();
+  return mainOrigin();
 }
+
+
 
 function originOfRun(run: ActiveRun): Origin {
   return { sessionId: run.spec.sessionId, taskId: run.spec.taskId ?? null, channelId: channelOfSpec(run.spec), run };
@@ -108,7 +105,7 @@ function ambiguousOrigin(tool: string, runs: ActiveRun[]): Error {
   const where = labels.map((l) => l.where);
   const remedy = [...new Set(labels.map((l) => l.arg))].join(' or ');
   return new Error(
-    `Nothing was posted: ${runs.length} turns are running at once (${where.join(', ')}) and more than one is using ${tool}, so I can't tell which one this belongs to. Call ${tool} again with task_id: ${remedy}.`,
+    `Nothing was posted: ${runs.length} turns are running at once (${where.join(', ')}) and more than one is using ${tool}, so I can't tell which one this belongs to. Call ${tool} again with origin_token from the intended run. Candidates: ${remedy}.`,
   );
 }
 
@@ -199,7 +196,7 @@ function markVersion(fileId: string, pageId: string) {
 
 export async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
   kv.set('last_tool_call_at', Date.now());
-  const o = await originOf(name, args.task_id);
+  const o = await originOf(name, args);
   const channelScope = channels.get(o.channelId);
   if (channelScope?.allowed_tools?.length && !channelScope.allowed_tools.includes(name)) {
     throw new Error(
@@ -304,7 +301,30 @@ export async function executeTool(name: string, args: Record<string, unknown>): 
       // plain spend authorization, so providerFromEnv throws before anything is posted.
       const provider = providerFromEnv(process.env);
       const input = paymentInput(args, config.maxTransactionCents);
-      const item = postCard(paymentCard(input, { taskId: o.taskId, cardProvider: provider?.name ?? null }), o);
+      const itemText = [input.merchant, input.merchant_url, ...input.items.map((i) => i.title)];
+      const refused = approvalPolicyRefusal({
+        action: 'pay',
+        title: `Pay ${money(input.amount_cents, input.currency)} to ${input.merchant}`,
+        summary: input.items.map((i) => i.title).join(', '),
+        destination: input.merchant_url,
+      });
+      if (refused) throw new Error(refused);
+      const seenFindings = new Set<string>();
+      const findings = itemText.flatMap((s) => scanOutbound(s)).filter((f) => {
+        const key = `${f.tier}:${f.label}:${f.redacted}`;
+        if (seenFindings.has(key)) return false;
+        seenFindings.add(key);
+        return true;
+      });
+      const blocked = findings.filter((f) => f.tier === 'never_share');
+      if (blocked.length) {
+        const kinds = [...new Set(blocked.map((f) => f.label))].join(', ');
+        const hints = blocked.map((f) => f.redacted).join(', ');
+        throw new Error(`Payment blocked: the text looks like it contains ${kinds}: ${hints}. Remove the secret and post again without it — never paste the full value.`);
+      }
+      const consent = findings.filter((f) => f.tier === 'needs_consent');
+      const scanWarning = consent.length ? `Contains ${[...new Set(consent.map((f) => f.label))].join(', ')} — check it before paying.` : undefined;
+      const item = postCard(paymentCard(input, { taskId: o.taskId, cardProvider: provider?.name ?? null, scanWarning }), o);
       if (o.taskId) markTaskWaiting(o.taskId);
       const total = money(input.amount_cents, input.currency);
       pushSafe(

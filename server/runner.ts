@@ -5,6 +5,7 @@ export {
   __resetBriefDedupe,
   abortActiveRuns,
   agentState,
+  activeRuns,
   briefDedupeAllowed,
   confirmTask,
   mainSessionId,

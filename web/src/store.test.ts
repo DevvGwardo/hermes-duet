@@ -1,9 +1,13 @@
-import { expect, test } from 'bun:test';
+import { beforeEach, expect, test } from 'bun:test';
 import type { Channel, Item, Routine, Snapshot } from '../../shared/types';
 import { applyEvent, applySnapshot, channelItems, getState, mergeItems, setState } from './store';
 
 const item = (id: string, extra: Partial<Item> = {}): Item => ({ id, kind: 'card', created_at: 1, updated_at: 1, ...extra });
 const channel = (id: string, slug = id): Channel => ({ id, name: id, slug, session_id: `s-${id}`, created_at: 1, updated_at: 1 });
+
+beforeEach(() => {
+  setState({ items: [], tasks: [], files: [], hasMoreFiles: false, pages: [], routines: [], channels: [], channelId: null, pending: [], hasMoreBy: {}, hasMoreTasks: false });
+});
 
 const snapshot = (extra: Partial<Snapshot> = {}): Snapshot => ({
   items: [],

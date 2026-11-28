@@ -510,11 +510,12 @@ function TaskComposer({ taskId, dialogRef }: { taskId: string; dialogRef: RefObj
     setBusy(true);
     setErr(null);
     setNote(null);
+    setText('');
     try {
       const r = await api.messageTask(taskId, t);
-      setText('');
       setNote(r.delivered ? 'Sent to the running task.' : 'The run was between steps — it picks this up next.');
     } catch (e: any) {
+      setText((cur) => (cur.trim() ? cur : t));
       setErr(e?.message ?? 'That did not go through.');
     } finally {
       setBusy(false);

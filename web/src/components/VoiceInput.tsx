@@ -196,6 +196,8 @@ export function useVoiceDictation({
   const speechAbortedRef = useRef(false);
   const finalizedIndicesRef = useRef<Set<number>>(new Set());
   const failedTakeUrlRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -300,6 +302,7 @@ export function useVoiceDictation({
       take: { blob: Blob; mimeType: string; objectUrl?: string },
       retry: boolean,
     ) => {
+      if (!mountedRef.current) return;
       const said = res.text.trim();
       if (res.error && !said) {
         replaceFailedTake({
@@ -388,10 +391,15 @@ export function useVoiceDictation({
       setNotice(null);
       setStatusMessage('Transcribing audio.');
 
+      transcribeAbortRef.current?.abort();
+      const controller = new AbortController();
+      transcribeAbortRef.current = controller;
       try {
-        const res = await api.transcribe(result.blob, result.mimeType);
+        const res = await api.transcribe(result.blob, result.mimeType, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
         applyTranscribeResult(res, result, false);
       } catch (e: any) {
+        if (!mountedRef.current || controller.signal.aborted) return;
         const objectUrl = URL.createObjectURL(result.blob);
         replaceFailedTake({
           blob: result.blob,
@@ -403,7 +411,8 @@ export function useVoiceDictation({
         setError(null);
         setStatusMessage('Transcription failed. Saved locally for retry.');
       } finally {
-        setMode('idle');
+        if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
+        if (mountedRef.current) setMode('idle');
       }
     } finally {
       stoppingRef.current = false;
@@ -547,30 +556,37 @@ export function useVoiceDictation({
     replaceFailedTake({ ...take, retrying: true });
     setError(null);
     setStatusMessage('Retrying transcription.');
+    transcribeAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
     try {
       let res: { text: string; attachment: Attachment; error?: string };
       if (take.attachment?.id) {
         try {
-          res = await api.retryTranscribe(take.attachment.id);
+          res = await api.retryTranscribe(take.attachment.id, controller.signal);
         } catch (err) {
           if (err instanceof HttpError && err.status === 404) {
-            res = await api.transcribe(take.blob, take.mimeType);
+            res = await api.transcribe(take.blob, take.mimeType, controller.signal);
           } else {
             throw err;
           }
         }
       } else {
-        res = await api.transcribe(take.blob, take.mimeType);
+        res = await api.transcribe(take.blob, take.mimeType, controller.signal);
       }
 
+      if (!mountedRef.current || controller.signal.aborted) return;
       applyTranscribeResult(res, take, true);
     } catch (e: any) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       replaceFailedTake({
         ...take,
         error: e?.message ?? 'Could not transcribe that memo.',
         retrying: false,
       });
       setStatusMessage('Retry failed.');
+    } finally {
+      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
     }
   }, [applyTranscribeResult, failedTake, replaceFailedTake]);
 
@@ -660,6 +676,14 @@ export function useVoiceDictation({
       setMode('idle');
     }
   }, [clearHoldTimer, mode, recorder.state]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      transcribeAbortRef.current?.abort();
+    };
+  }, []);
 
   // Cleanup SpeechRecognition, timers, and object URLs on unmount.
   useEffect(

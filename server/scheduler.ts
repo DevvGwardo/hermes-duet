@@ -21,10 +21,20 @@ export function __resetBriefHeld() {
 function releaseHeld(s: Settings, now: { date: string; minutes: number }, nowMs: number) {
   const held = kv.get<HeldPush[]>('push_held', []);
   if (!held.length || inQuietHours(s, new Date(nowMs))) return;
-  kv.set('push_held', []);
-  if (briefCoversHeld(s, now, kv.get('brief_last_date', ''))) return;
+  if (briefCoversHeld(s, now, kv.get('brief_last_date', ''))) {
+    kv.set('push_held', []);
+    return;
+  }
   const p = awayPush(held, (id) => stillWorth(items.get(id)));
-  if (p) notify(p).catch((e) => console.warn('[push]', e));
+  if (!p) {
+    kv.set('push_held', []);
+    return;
+  }
+  notify(p)
+    .then((sent) => {
+      if (sent > 0) kv.set('push_held', []);
+    })
+    .catch((e) => console.warn('[push]', e));
 }
 
 /**

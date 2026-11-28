@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { broadcast, clientCount, sseResponse } from './bus';
+import { broadcast, clientCount, currentEventSeq, sseResponse } from './bus';
 
 async function firstChunk(res: Response): Promise<string> {
   const reader = res.body!.getReader();
@@ -33,6 +33,15 @@ test('sse stream opens with retry + hello and tracks client count', async () => 
   const chunk = await firstChunk(res);
   expect(chunk).toContain('retry: 3000');
   expect(chunk).toContain('"type":"hello"');
+});
+
+test('sse replays bounded history after the snapshot cursor', async () => {
+  const before = currentEventSeq();
+  broadcast({ type: 'hello', at: 424242 });
+  const res = sseResponse(new Request(`http://x/events?after=${before}`));
+  const chunk = await firstChunk(res);
+  expect(chunk).toContain('id:');
+  expect(chunk).toContain('424242');
 });
 
 test('a stalled client is disconnected instead of buffering forever', async () => {

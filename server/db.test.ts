@@ -246,15 +246,17 @@ test('attachments add, get, link, and toAttachment kind mapping', () => {
   const imgId = `att-img-${newId()}`;
   const audId = `att-aud-${newId()}`;
   const docId = `att-doc-${newId()}`;
+  const parentId = `item-parent-${newId()}`;
+  items.save({ id: parentId, kind: 'user', text: 'parent', channel_id: GENERAL_CHANNEL, created_at: Date.now(), updated_at: Date.now() });
   try {
     const img = attachments.add({ id: imgId, filename: 'photo.jpg', mime: 'image/jpeg', size: 123, path: '/tmp/photo.jpg' });
     const aud = attachments.add({ id: audId, filename: 'memo.m4a', mime: 'audio/mp4', size: 456, path: '/tmp/memo.m4a' });
     const doc = attachments.add({ id: docId, filename: 'plan.pdf', mime: 'application/pdf', size: 789, path: '/tmp/plan.pdf' });
     expect(img.item_id).toBeNull();
 
-    attachments.link([imgId, audId], 'item-parent-1');
-    expect(attachments.get(imgId)?.item_id).toBe('item-parent-1');
-    expect(attachments.get(audId)?.item_id).toBe('item-parent-1');
+    attachments.link([imgId, audId], parentId);
+    expect(attachments.get(imgId)?.item_id).toBe(parentId);
+    expect(attachments.get(audId)?.item_id).toBe(parentId);
     expect(attachments.get(docId)?.item_id).toBeNull();
     expect(attachments.get('missing-att')).toBeNull();
 
@@ -263,6 +265,7 @@ test('attachments add, get, link, and toAttachment kind mapping', () => {
     expect(toAttachment(doc).kind).toBe('file');
   } finally {
     for (const id of [imgId, audId, docId]) db.query('DELETE FROM attachments WHERE id = ?').run(id);
+    db.query('DELETE FROM items WHERE id = ?').run(parentId);
   }
 });
 
@@ -283,6 +286,11 @@ test('files.all caps at 200 rows ordered newest first', () => {
     expect(list[0]!.id).toBe(added[204]);
     expect(list[199]!.id).toBe(added[5]);
     expect(list.some((f) => f.id === added[0])).toBe(false);
+    expect(files.hasOlder()).toBe(true);
+    const older = files.before(list[199]!.id, 10);
+    expect(older.files.length).toBeGreaterThanOrEqual(5);
+    expect(older.files[0]!.id).toBe(added[4]);
+    expect(older.files.some((f) => f.id === added[5])).toBe(false);
   } finally {
     for (const id of added) {
       db.query('DELETE FROM files WHERE id = ?').run(id);

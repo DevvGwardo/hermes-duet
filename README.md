@@ -149,6 +149,7 @@ All settings are optional. Put them in `.env` — see [`.env.example`](.env.exam
 | `DUET_PUBLIC_URL` | — | HTTPS address for phone access; required for iOS push |
 | `DUET_PORT` / `DUET_INTERNAL_PORT` | `7456` / `7457` | App port and loopback-only internal API port |
 | `DUET_HERMES_URL` | `http://127.0.0.1:8642` | Hermes gateway address |
+| `DUET_GATEWAY_KEYS` | — | JSON map of gateway URL/origin to its own API key; credentials are never shared across origins |
 | `DUET_HERMES_KEY` | from `~/.hermes/.env` | Hermes API key |
 | `DUET_USER_NAME` | — | How the agent addresses you |
 | `DUET_CONTEXT_FILE` | `./context.local.md` | Shared context sources file |

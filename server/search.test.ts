@@ -1,4 +1,4 @@
-import { Database } from 'bun:sqlite';
+import { Database } from './sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { Item } from '../shared/types';
 import { GENERAL_CHANNEL, applySchema } from './schema';
@@ -30,7 +30,13 @@ function seeded(): Database {
     channel_id: 'chan-finances',
     card: { type: 'note', title: 'Tax documents', status: 'info', body: 'The accountant needs the rent receipts.' },
   });
+  db.query('INSERT INTO tasks(id, status, session_id, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?)').run(
+    't1', 'done', 's1', 4000, 4000, JSON.stringify({ id: 't1', title: 'Rent analysis', status: 'done', steps: [], created_at: 4000, updated_at: 4000, background: true }),
+  );
   db.query('INSERT INTO fts_assets(ref_id, kind, title, body) VALUES (?, ?, ?, ?)').run('t1', 'task', 'Rent analysis', 'Compare three years of rent and deposits');
+  db.query('INSERT INTO files(id, path, created_at, json) VALUES (?, ?, ?, ?)').run(
+    'f1', '/tmp/march.pdf', 5000, JSON.stringify({ id: 'f1', title: 'March statement', name: 'march.pdf', mime: 'application/pdf', size: 5, created_at: 5000 }),
+  );
   db.query('INSERT INTO fts_assets(ref_id, kind, title, body) VALUES (?, ?, ?, ?)').run('f1', 'file', 'March statement', 'bank statement pdf');
   return db;
 }
@@ -325,7 +331,7 @@ describe('search', () => {
     expect(hits.find((h) => h.id === 'old-card')!.snippet.toLowerCase()).toContain('deposit');
   });
 
-  test('asset hits carry the real created_at from tasks, files and pages (0 only for orphaned index rows)', () => {
+  test('asset hits carry real created_at and omit orphaned index rows', () => {
     const db = new Database(':memory:');
     applySchema(db);
     db.query('INSERT INTO tasks(id, status, session_id, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?)').run(
@@ -359,7 +365,7 @@ describe('search', () => {
     expect(hits.find((h) => h.id === 'task-real')?.created_at).toBe(1700000100000);
     expect(hits.find((h) => h.id === 'file-real')?.created_at).toBe(1700000200000);
     expect(hits.find((h) => h.id === 'page-real')?.created_at).toBe(1700000300000);
-    expect(hits.find((h) => h.id === 'ghost-task')?.created_at).toBe(0);
+    expect(hits.find((h) => h.id === 'ghost-task')).toBeUndefined();
   });
 
   test('upgrading from v3 rebuilds fts_items and fts_assets with new subfields and drops superseded file versions', () => {

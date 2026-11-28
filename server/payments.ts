@@ -14,11 +14,20 @@ export const CARD_TTL_MS = 60 * 60_000;
 
 type Env = Record<string, string | undefined>;
 
-export function money(cents: number, currency = 'USD'): string {
+export function minorUnitDigits(currency = 'USD'): number {
   try {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(cents / 100);
+    return Math.max(0, Math.min(4, new Intl.NumberFormat('en-US', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2));
   } catch {
-    return `${(cents / 100).toFixed(2)} ${currency}`;
+    return 2;
+  }
+}
+
+export function money(cents: number, currency = 'USD'): string {
+  const divisor = 10 ** minorUnitDigits(currency);
+  try {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(cents / divisor);
+  } catch {
+    return `${(cents / divisor).toFixed(minorUnitDigits(currency))} ${currency}`;
   }
 }
 
@@ -65,6 +74,8 @@ export function paymentInput(raw: unknown, capCents = DEFAULT_CAP_CENTS): Paymen
     throw new Error('merchant_url must be an http(s) URL for the checkout page');
   }
   if (!parsed.hostname) throw new Error('merchant_url must name the checkout host');
+  const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+  if (parsed.protocol === 'http:' && !local) throw new Error('merchant_url must use https for a remote checkout');
   const merchant_url = parsed.href;
   const merchant_host = parsed.hostname;
   const currency = (text(src.currency, 8) || 'USD').toUpperCase();
@@ -92,7 +103,7 @@ export function paymentInput(raw: unknown, capCents = DEFAULT_CAP_CENTS): Paymen
 }
 
 /** The card the agent's request_payment posts: itemized, capped, bound to the checkout page, and explicit about what approval means. */
-export function paymentCard(input: PaymentInput, opts: { taskId?: string | null; cardProvider?: string | null } = {}): CardData {
+export function paymentCard(input: PaymentInput, opts: { taskId?: string | null; cardProvider?: CardData['card_provider']; scanWarning?: string } = {}): CardData {
   const total = money(input.amount_cents, input.currency);
   const how = opts.cardProvider
     ? `Approving creates a single-use ${opts.cardProvider} card limited to ${total} and types it into the checkout at ${input.merchant_host}.`
@@ -107,6 +118,8 @@ export function paymentCard(input: PaymentInput, opts: { taskId?: string | null;
     amount_cents: input.amount_cents,
     currency: input.currency,
     cap_cents: input.cap_cents,
+    card_provider: opts.cardProvider ?? null,
+    scan_warning: opts.scanWarning,
     line_items: input.items,
     action_label: `Approve & pay ${total}`,
     status: 'pending',
@@ -137,6 +150,9 @@ export function paymentPrompt(card: CardData, cardId: string, decision: { approv
   if (opts.last4) {
     const where = card.merchant_host ?? merchant;
     return `[payment ${cardId}] APPROVED: ${total} at ${merchant}. A single-use card ending ${opts.last4} was issued (good for one transaction, for the next hour, and only up to ${total}), but could not be typed into the browser automatically because the checkout payment fields were missing or the tab was not on ${where}. Navigate to the payment form on ${where} or ask the user to retry or enter the card — do not proceed with checkout without card details or exceed ${total}.`;
+  }
+  if (card.card_provider) {
+    return `[payment ${cardId}] APPROVAL RECEIVED BUT PAYMENT NOT COMPLETED: ${total} at ${merchant}. The promised ${card.card_provider} card was not issued or filled. Do not pay with another method and do not look for a workaround. Tell the user the card step failed and ask them to retry.`;
   }
   return `[payment ${cardId}] APPROVED: ${total} at ${merchant}. The user authorized spending up to ${total}; this is their approval for a purchase at exactly that total. Go ahead with the checkout they asked for, confirm the final amount is exactly ${total}, and if the site asks for more, stop and send a new request_payment for the difference.`;
 }

@@ -564,7 +564,8 @@ function ChannelFields({
   function toggleTool(name: string) {
     const cur = allowedTools ?? CHANNEL_TOOL_OPTIONS.map((t) => t.name);
     const next = cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name];
-    onAllowedTools(next.length ? next : []);
+    if (!next.length) return; // empty means unrestricted on the server; keep at least one explicit restriction
+    onAllowedTools(next);
   }
   return (
     <>
@@ -601,7 +602,7 @@ function ChannelFields({
           <div className="channel-tools-grid">
             {CHANNEL_TOOL_OPTIONS.map((t) => (
               <label key={t.name} className="channel-tool-check">
-                <input type="checkbox" checked={allowedTools.includes(t.name)} onChange={() => toggleTool(t.name)} />
+                <input type="checkbox" checked={allowedTools.includes(t.name)} disabled={allowedTools.length === 1 && allowedTools.includes(t.name)} onChange={() => toggleTool(t.name)} />
                 <span>{t.label}</span>
               </label>
             ))}

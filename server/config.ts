@@ -56,18 +56,35 @@ function positiveNumber(name: string, fallback: number): number {
   return n;
 }
 
+function pathEnv(name: string, fallback: string): string {
+  const raw = env[name]?.trim();
+  return raw ? raw : fallback;
+}
+
+function expandPath(raw: string): string {
+  let out = raw;
+  if (out === '~') out = homedir();
+  else if (out.startsWith('~/') || out.startsWith('~\\')) out = join(homedir(), out.slice(2));
+  return out.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (_m, a, b) => env[a || b] ?? _m);
+}
+
+const defaultHermesHome =
+  process.platform === 'win32' && env.LOCALAPPDATA?.trim()
+    ? join(env.LOCALAPPDATA, 'hermes')
+    : join(homedir(), '.hermes');
+
 export const config = {
   root,
-  dataDir: env.DUET_DATA_DIR ?? (env.NODE_ENV === 'test' || env.VITEST ? mkdtempSync(join(tmpdir(), 'duet-test-')) : join(root, 'data')),
+  dataDir: expandPath(pathEnv('DUET_DATA_DIR', env.NODE_ENV === 'test' || env.VITEST ? mkdtempSync(join(tmpdir(), 'duet-test-')) : join(root, 'data'))),
   webDir: join(root, 'web', 'dist'),
-  host: env.DUET_HOST ?? '0.0.0.0',
-  port: positiveNumber('DUET_PORT', 3000),
+  host: env.DUET_HOST?.trim() || '127.0.0.1',
+  port: positiveNumber('DUET_PORT', 7456),
   /** Loopback-only listener for the MCP shim and the CLI. Never point the tunnel here. */
   internalPort: positiveNumber('DUET_INTERNAL_PORT', 7457),
   publicUrl: env.DUET_PUBLIC_URL ?? '',
   hermesUrl: (env.DUET_HERMES_URL ?? (env.NODE_ENV === 'test' ? 'http://127.0.0.1:0' : 'http://127.0.0.1:8642')).replace(/\/$/, ''),
   hermesKey: env.DUET_HERMES_KEY ?? env.API_SERVER_KEY ?? '',
-  hermesHome: env.HERMES_HOME ?? join(homedir(), '.hermes'),
+  hermesHome: expandPath(pathEnv('HERMES_HOME', defaultHermesHome)),
   hermesModel: env.DUET_HERMES_MODEL ?? 'hermes-agent',
   /** A run that sends no event for this long (and isn't waiting on the user) is stopped as hung (runHung). */
   runTimeoutMs: positiveNumber('DUET_RUN_TIMEOUT_MS', 45 * 60_000),
@@ -88,7 +105,7 @@ export const config = {
   meetingLeadMinutes: positiveNumber('DUET_MEETING_LEAD_MIN', 15),
   userName: env.DUET_USER_NAME ?? '',
   /** Markdown list of where this user's context lives (task lists, notes, inboxes). Gitignored by default. */
-  contextFile: env.DUET_CONTEXT_FILE ?? join(root, 'context.local.md'),
+  contextFile: expandPath(pathEnv('DUET_CONTEXT_FILE', join(root, 'context.local.md'))),
   /** Hermes memory scope (X-Hermes-Session-Key). Sessions stay bound to the scope they were created with. */
   sessionScope: env.DUET_SESSION_SCOPE ?? 'hermes-duet',
   /** Extra device-cookie name to accept, for installs that paired under an older cookie name. */
