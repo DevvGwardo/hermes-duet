@@ -980,6 +980,23 @@ describe('phase 2 API & security hardening', () => {
     }
   });
 
+  test('the app shell only lets images load from the app itself, so a reply cannot beacon to a remote host', async () => {
+    const origWebDir = config.webDir;
+    const dir = mkdtempSync(join(tmpdir(), 'duet-csp-'));
+    writeFileSync(join(dir, 'index.html'), '<html>ok</html>');
+    config.webDir = dir;
+    try {
+      const shell = await app('/');
+      expect(shell.status).toBe(200);
+      const csp = shell.headers.get('content-security-policy') ?? '';
+      const imgSrc = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('img-src'));
+      expect(imgSrc).toBe("img-src 'self' data: blob:");
+    } finally {
+      config.webDir = origWebDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('serveStatic sets asset cache-control, sw.js header, and blocks sibling webDir escape; compressJson uses UTF-8 byteLength', async () => {
     const origWebDir = config.webDir;
     const dir = mkdtempSync(join(tmpdir(), 'duet-static-'));
