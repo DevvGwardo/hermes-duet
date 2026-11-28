@@ -45,9 +45,18 @@ describe('paired routes', () => {
   });
 
   test('the app shell blocks framing', async () => {
-    const res = await app('/');
-    expect(res.status).toBe(200);
-    expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    const origWebDir = config.webDir;
+    const dir = mkdtempSync(join(tmpdir(), 'duet-framing-'));
+    writeFileSync(join(dir, 'index.html'), '<html>ok</html>');
+    config.webDir = dir;
+    try {
+      const res = await app('/');
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    } finally {
+      config.webDir = origWebDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('an unpaired request is refused with JSON, not the app shell', async () => {
