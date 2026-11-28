@@ -1,0 +1,71 @@
+name: dependabot auto-merge
+
+# Dependabot bumps that can merge themselves once CI is green:
+#   - dev dependencies (build(deps-dev): ...) with the same major version
+#   - GitHub Actions bumps with dotted versions in the same major
+# Runtime deps (build(deps):) and any major-version jump stay manual —
+# those change what ships.
+on:
+  pull_request_target:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  automerge:
+    name: auto-merge safe dependabot bumps
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Parse the bump scope from the PR title
+        id: bump
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          from="$(printf '%s' "$TITLE" | sed -n 's/.* from \([0-9][0-9]*\)\..*/\1/p')"
+          to="$(printf '%s' "$TITLE" | sed -n 's/.* to \([0-9][0-9]*\)\..*/\1/p')"
+          if [ -z "$from" ] || [ -z "$to" ]; then
+            echo "scope=unknown" >> "$GITHUB_OUTPUT"
+          elif [ "$from" = "$to" ]; then
+            echo "scope=same-major" >> "$GITHUB_OUTPUT"
+          else
+            echo "scope=major" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decide whether this bump is auto-mergeable
+        id: gate
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          SCOPE: ${{ steps.bump.outputs.scope }}
+        run: |
+          case "$SCOPE" in
+            same-major) ;;
+            *) echo "merge=false" >> "$GITHUB_OUTPUT"; echo "Not same-major (scope: $SCOPE) — leaving manual."; exit 0 ;;
+          esac
+          case "$TITLE" in
+            *"deps-dev"*|*"actions/"*)
+              echo "merge=true" >> "$GITHUB_OUTPUT"; echo "Safe bump, waiting for CI." ;;
+            *)
+              echo "merge=false" >> "$GITHUB_OUTPUT"; echo "Runtime dependency bump — leaving manual." ;;
+          esac
+
+      - name: Wait for CI
+        if: steps.gate.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: gh pr checks "$PR" --watch --fail-fast
+
+      - name: Squash-merge
+        if: steps.gate.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge "$PR" --squash --delete-branch
