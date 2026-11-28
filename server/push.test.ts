@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import webpush from 'web-push';
+import webpush from './webpush';
 import type { Settings } from '../shared/types';
 import { localParts } from './clock';
 import { channels, db, kv, newId } from './db';

@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import webpush from 'web-push';
+import webpush from './webpush';
 import type { Item, Page, Routine, Settings, Task } from '../shared/types';
 import { config } from './config';
 import { db, items, kv, newId, pages, routines, settings, tasks } from './db';

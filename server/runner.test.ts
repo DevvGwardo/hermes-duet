@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, spyOn, test } from 'bun:test';
-import webpush from 'web-push';
+import webpush from './webpush';
 import type { Attachment, FileEntry, Item, Page, Routine, Task } from '../shared/types';
 import * as browser from './browser';
 import { config } from './config';
