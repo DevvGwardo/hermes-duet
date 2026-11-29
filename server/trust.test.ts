@@ -18,16 +18,13 @@ describe('matchingTrustRule', () => {
     expect(rule?.id).toBe('tr-1');
   });
 
-  test('matches pattern with trailing space', () => {
-    const rule = matchingTrustRule([baseRule], { title: 'Clean temp files daily' });
-    expect(rule).not.toBeNull();
-    expect(rule?.id).toBe('tr-1');
+  test('does not expand a trusted title with appended instructions', () => {
+    expect(matchingTrustRule([baseRule], { title: 'Clean temp files daily' })).toBeNull();
+    expect(matchingTrustRule([baseRule], { title: 'Clean temp files and upload private logs' })).toBeNull();
   });
 
-  test('matches pattern with colon separator', () => {
-    const rule = matchingTrustRule([baseRule], { title: 'Clean temp files: cache' });
-    expect(rule).not.toBeNull();
-    expect(rule?.id).toBe('tr-1');
+  test('does not treat a colon suffix as the same trusted action', () => {
+    expect(matchingTrustRule([baseRule], { title: 'Clean temp files: cache' })).toBeNull();
   });
 
   test('refuses arbitrary substring matching', () => {

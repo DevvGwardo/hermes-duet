@@ -21,7 +21,7 @@ const sourceSchema = {
 };
 const sourcesField = { type: 'array', description: SOURCES_DESC, items: sourceSchema, maxItems: 6 };
 
-export const TOOLS = [
+const RAW_TOOLS = [
   {
     name: 'request_approval',
     description:
@@ -427,5 +427,22 @@ export const TOOLS = [
     },
   },
 ] as const;
+
+export const TOOLS = RAW_TOOLS.map((tool) => {
+  if (!('task_id' in tool.inputSchema.properties)) return tool;
+  return {
+    ...tool,
+    inputSchema: {
+      ...tool.inputSchema,
+      properties: {
+        ...tool.inputSchema.properties,
+        origin_token: {
+          type: 'string',
+          description: 'Required when several Hermes Duet runs are live. Copy the exact Duet origin token from your standing instructions; it verifies which run is calling this tool.',
+        },
+      },
+    },
+  };
+});
 
 export type ToolName = (typeof TOOLS)[number]['name'];

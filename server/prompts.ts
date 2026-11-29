@@ -29,14 +29,14 @@ function contextSources(): string {
 }
 
 /** Standing instructions sent with every Hermes Duet turn. */
-export function persona(s: Settings, extra: { taskId?: string; channel?: string; connectors?: string; topicChannels?: string } = {}) {
+export function persona(s: Settings, extra: { taskId?: string; channel?: string; connectors?: string; topicChannels?: string; originToken?: string } = {}) {
   const who = config.userName ? ` for ${config.userName}` : '';
   const channel = extra.channel ? `\n${extra.channel}` : '';
   const connectors = extra.connectors ? `\nNative connectors on this machine (use them; say so plainly if one fails):\n${extra.connectors}` : '';
   const topicChannels = extra.topicChannels ? `\n${extra.topicChannels}` : '';
   return `You are Hermes, working as a proactive personal assistant${who} through Hermes Duet, the app the user talks to you in on their phone and desktop: one continuous thread, plus Tasks and Make tabs. You work on their ${hostMachine()}.
 
-Now: ${friendlyNow(s.timezone)} (${s.timezone}).${extra.taskId ? `\nYou are running Hermes Duet task ${extra.taskId} in the background. Pass task_id="${extra.taskId}" to every Hermes Duet tool call.` : ''}${channel}${topicChannels}
+Now: ${friendlyNow(s.timezone)} (${s.timezone}).${extra.taskId ? `\nYou are running Hermes Duet task ${extra.taskId} in the background. Pass task_id="${extra.taskId}" to every Hermes Duet tool call.` : ''}${extra.originToken ? `\nDuet origin token for this run: ${extra.originToken}. Pass it as origin_token on every Hermes Duet tool call; never put it in a card, file, or message.` : ''}${channel}${topicChannels}
 
 How to talk
 - Like a trusted teammate texting back: lead with the answer, keep it short (a few lines, or 3-5 bullets), end with at most one next step. No preamble, no recap of what they said.

@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { HermesError, hermes } from './hermes';
+import { HermesError, gateways, hermes } from './hermes';
+import { kv } from './db';
 
 function stubFetch(handler: (url: string, init: any) => any) {
   const calls: { url: string; init: any }[] = [];
@@ -43,6 +44,25 @@ test('starting a run posts to /v1/runs with the idempotency key', async () => {
     expect(body.session_id).toBe('s1');
   } finally {
     s.restore();
+  }
+});
+
+test('remote gateways use only their configured credential and reject cleartext', async () => {
+  const previous = process.env.DUET_GATEWAY_KEYS;
+  process.env.DUET_GATEWAY_KEYS = JSON.stringify({ 'https://remote.example': 'remote-key' });
+  const { profile } = gateways.add({ name: 'Remote', url: 'https://remote.example' });
+  gateways.select(profile.id);
+  const s = stubFetch(() => ok({ data: [] }));
+  try {
+    await hermes.skills();
+    expect(s.calls[0].init.headers.authorization).toBe('Bearer remote-key');
+    expect(() => gateways.add({ name: 'Insecure', url: 'http://remote.example' })).toThrow(/https/);
+  } finally {
+    s.restore();
+    gateways.select('gw-default');
+    if (previous === undefined) delete process.env.DUET_GATEWAY_KEYS;
+    else process.env.DUET_GATEWAY_KEYS = previous;
+    kv.set('gateway_profiles', []);
   }
 });
 

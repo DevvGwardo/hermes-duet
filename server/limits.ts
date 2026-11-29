@@ -57,6 +57,7 @@ export const limits = {
   uploads: new SlidingWindow(30, 60_000),
   transcribe: new SlidingWindow(20, 60_000),
   briefAudio: new SlidingWindow(30, 60_000),
+  deliverableActions: new SlidingWindow(30, 60_000),
 };
 
 export function resetLimits() {

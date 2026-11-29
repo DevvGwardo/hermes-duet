@@ -1,4 +1,4 @@
-import { Database } from 'bun:sqlite';
+import { Database } from './sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { Item } from '../shared/types';
 import { indexItem } from './search';

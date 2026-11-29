@@ -3,12 +3,12 @@
 // forwarded to the Hermes Duet server's loopback-only internal API.
 
 import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { config } from './config';
 import { TOOLS } from './tools';
 
-const dataDir = process.env.DUET_DATA_DIR ?? join(resolve(dirname(fileURLToPath(import.meta.url)), '..'), 'data');
-const base = `http://127.0.0.1:${process.env.DUET_INTERNAL_PORT ?? 7457}`;
+const dataDir = config.dataDir;
+const base = `http://127.0.0.1:${config.internalPort}`;
 
 function token() {
   // Read on every call so a server restart that rotates nothing still works, and a

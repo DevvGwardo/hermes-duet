@@ -17,7 +17,7 @@ import { UserError } from './errors';
 import { sleep, whichCommand } from './exec';
 
 const debugPort = () => Number(process.env.DUET_CHROME_PORT ?? 9333);
-const profileDir = () => process.env.DUET_CHROME_PROFILE ?? join(config.hermesHome, 'duet-chrome');
+const profileDir = () => process.env.DUET_CHROME_PROFILE?.trim() || join(config.hermesHome, 'duet-chrome');
 
 /** Discover Google Chrome / Chromium binary path on macOS, Windows, or Linux unless DUET_CHROME_BIN is set. */
 export function findChrome(
@@ -271,31 +271,48 @@ async function startScreencast(targetId: string) {
   emitTabs();
 }
 
+let tabsInFlight: Promise<Tab[]> | null = null;
+let tabsAgain = false;
+
 function emitTabs() {
-  buildTabs().then((tabs) => {
-    for (const s of tabSinks) {
-      try {
-        s(tabs);
-      } catch {}
-    }
-  });
+  if (tabsInFlight) {
+    tabsAgain = true;
+    return;
+  }
+  tabsInFlight = buildTabs()
+    .then((tabs) => {
+      for (const s of tabSinks) {
+        try {
+          s(tabs);
+        } catch {}
+      }
+      return tabs;
+    })
+    .catch((e) => {
+      log('tab discovery failed', e?.message ?? e);
+      return [];
+    })
+    .finally(() => {
+      tabsInFlight = null;
+      if (tabsAgain) {
+        tabsAgain = false;
+        emitTabs();
+      }
+    });
 }
 
 export async function buildTabs(): Promise<Tab[]> {
-  try {
-    const r = await send('Target.getTargets');
-    const infos = (r?.result?.targetInfos ?? []) as any[];
-    return infos
-      .filter((i) => i.type === 'page' && !String(i.url).startsWith('devtools://'))
-      .map((i) => ({
-        id: i.targetId,
-        title: i.title || titles.get(i.targetId)?.title || '',
-        url: i.url || '',
-        active: i.targetId === active,
-      }));
-  } catch {
-    return [];
-  }
+  const r = await send('Target.getTargets');
+  if (!r?.result || !Array.isArray(r.result.targetInfos)) throw new Error('invalid Target.getTargets response');
+  const infos = r.result.targetInfos as any[];
+  return infos
+    .filter((i) => i.type === 'page' && !String(i.url).startsWith('devtools://'))
+    .map((i) => ({
+      id: i.targetId,
+      title: i.title || titles.get(i.targetId)?.title || '',
+      url: i.url || '',
+      active: i.targetId === active,
+    }));
 }
 
 export async function connect(): Promise<void> {
@@ -331,6 +348,8 @@ export async function connect(): Promise<void> {
         if (ws === sock) ws = null;
         sessions.clear();
         active = null;
+        titles.clear();
+        lastFrame = null;
         rejectPending('browser connection closed');
         // A phone still watching should get its picture back by itself: Chrome can be
         // restarted or crash underneath us, and "close and reopen the pane" is not an answer.
@@ -614,6 +633,7 @@ export function close(): void {
   titles.clear();
   active = null;
   lastFrame = null;
+  tabsAgain = false;
   rejectPending('browser shutting down');
   if (sock) {
     try {
@@ -683,7 +703,7 @@ async function sessionId(): Promise<string> {
  * When `expectedSite` is supplied, origin AND `document.activeElement` are re-verified immediately before
  * `Input.insertText` so a page script navigation or focus steal cannot redirect sensitive credentials or card digits.
  */
-async function typeInto(sid: string, selectors: string[], value: string, expectedSite?: string): Promise<boolean> {
+async function typeInto(sid: string, selectors: string[], value: string, expectedSite?: string, originCheck: (expected: string, actual: string) => boolean = sameOriginSite): Promise<boolean> {
   const expr = `(() => {
     const sels = ${JSON.stringify(selectors)};
     for (const s of sels) {
@@ -701,7 +721,7 @@ async function typeInto(sid: string, selectors: string[], value: string, expecte
   })()`;
   const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true }, sid);
   const v = r?.result?.result?.value as { ok?: boolean; href?: string } | undefined;
-  if (expectedSite && !sameOriginSite(expectedSite, String(v?.href ?? ''))) {
+  if (expectedSite && !originCheck(expectedSite, String(v?.href ?? ''))) {
     throw new UserError('the tab moved to another site before typing, so nothing was filled', 400);
   }
   if (!v?.ok) return false;
@@ -715,7 +735,7 @@ async function typeInto(sid: string, selectors: string[], value: string, expecte
   })()`;
   const check = await send('Runtime.evaluate', { expression: verifyExpr, returnByValue: true }, sid);
   const cv = check?.result?.result?.value as { ok?: boolean; href?: string } | undefined;
-  if (expectedSite && !sameOriginSite(expectedSite, String(cv?.href ?? ''))) {
+  if (expectedSite && !originCheck(expectedSite, String(cv?.href ?? ''))) {
     throw new UserError('the tab moved to another site before typing, so nothing was filled', 400);
   }
   if (!cv?.ok) {
@@ -803,6 +823,34 @@ export function sameOriginSite(expectedSite: string, pageUrl: string): boolean {
   return true;
 }
 
+/** Exact origin check for payment cards. Unlike saved-login autofill, no subdomain or scheme widening is allowed. */
+export function sameCardOrigin(expectedSite: string, pageUrl: string): boolean {
+  const raw = String(expectedSite ?? '').trim();
+  if (!raw) return false;
+  let page: URL;
+  try {
+    page = new URL(pageUrl);
+  } catch {
+    return false;
+  }
+  if (page.protocol !== 'https:' && !(page.protocol === 'http:' && isLocalHostname(page.hostname))) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    let exp: URL;
+    try {
+      exp = new URL(raw);
+    } catch {
+      return false;
+    }
+    if (exp.protocol !== 'https:' && !(exp.protocol === 'http:' && isLocalHostname(exp.hostname))) return false;
+    return exp.hostname === page.hostname && exp.protocol === page.protocol && effectivePort(exp) === effectivePort(page);
+  }
+  const colon = raw.lastIndexOf(':');
+  const hasPort = colon > 0 && /^\d+$/.test(raw.slice(colon + 1)) && !raw.includes(']');
+  const host = (hasPort ? raw.slice(0, colon) : raw).toLowerCase();
+  if (!host || host !== page.hostname.toLowerCase()) return false;
+  return !hasPort || effectivePort(page) === raw.slice(colon + 1);
+}
+
 /** Take the password back out of the DOM once the form has been submitted, so the page can't read it later. */
 async function clearPassword(sid: string): Promise<void> {
   const expr = `(() => {
@@ -863,15 +911,15 @@ const CARD_CVV = ['input[autocomplete="cc-csc"]', 'input[name*="cvc" i]', 'input
 export async function fillCard(card: { number: string; expMonth: number; expYear: number; cvv: string }, expectedSite: string): Promise<{ number: boolean; expiry: boolean; cvv: boolean }> {
   const sid = await sessionId();
   const pageUrl = await currentHref(sid);
-  if (!sameOriginSite(expectedSite, pageUrl)) {
+  if (!sameCardOrigin(expectedSite, pageUrl)) {
     const label = safeUrlHost(pageUrl) || 'an unknown page';
     const expectedLabel = safeUrlHost(expectedSite) || expectedSite || 'an unknown site';
     throw new UserError(`the tab is on ${label} but the card was approved for ${expectedLabel}, so nothing was filled`, 400);
   }
   const exp = `${String(card.expMonth).padStart(2, '0')}/${String(card.expYear).slice(-2)}`;
-  const number = await typeInto(sid, CARD_NUMBER, card.number, expectedSite);
-  const expiry = await typeInto(sid, CARD_EXPIRY, exp, expectedSite);
-  const cvv = await typeInto(sid, CARD_CVV, card.cvv, expectedSite);
+  const number = await typeInto(sid, CARD_NUMBER, card.number, expectedSite, sameCardOrigin);
+  const expiry = await typeInto(sid, CARD_EXPIRY, exp, expectedSite, sameCardOrigin);
+  const cvv = await typeInto(sid, CARD_CVV, card.cvv, expectedSite, sameCardOrigin);
   return { number, expiry, cvv };
 }
 

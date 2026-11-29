@@ -30,6 +30,7 @@ export function BrowserView({ onClose }: { onClose: () => void }) {
   const urlOpenRef = useRef(urlOpen);
   urlOpenRef.current = urlOpen;
   const activeTabUrlRef = useRef('');
+  const activeTabIdRef = useRef('');
   const [tabsOpen, setTabsOpen] = useState(false);
   const [mobile, setMobile] = useState(false);
   const [busy, setBusy] = useState<'fill' | 'viewport' | null>(null);
@@ -95,14 +96,70 @@ export function BrowserView({ onClose }: { onClose: () => void }) {
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
-      ws.onmessage = async (ev) => {
+      let pendingBinary: ArrayBuffer | null = null;
+      let decoding = false;
+      const clearCanvas = () => {
+        const canvas = canvasRef.current;
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        drawn = 0;
+      };
+      const decodePending = async () => {
+        if (decoding) return;
+        decoding = true;
+        try {
+          while (pendingBinary && !closed && wsRef.current === ws) {
+            const buf = pendingBinary;
+            pendingBinary = null;
+            if (buf.byteLength < 5) continue;
+            try {
+              const metaLen = new DataView(buf).getUint32(0, true);
+              const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
+              if (meta.tab && activeTabIdRef.current && meta.tab !== activeTabIdRef.current) continue;
+              const jpeg = new Uint8Array(buf, 4 + metaLen);
+              sizeRef.current = { w: meta.w || sizeRef.current.w, h: meta.h || sizeRef.current.h };
+              const mine = ++seq;
+              const bmp = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }));
+              if (closed || wsRef.current !== ws || mine < drawn || (meta.tab && activeTabIdRef.current && meta.tab !== activeTabIdRef.current)) {
+                bmp.close();
+                continue;
+              }
+              drawn = mine;
+              const canvas = canvasRef.current;
+              if (!canvas) {
+                bmp.close();
+                continue;
+              }
+              if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                canvas.width = bmp.width;
+                canvas.height = bmp.height;
+              }
+              canvas.getContext('2d')?.drawImage(bmp, 0, 0);
+              bmp.close();
+              setStatus('live');
+            } catch {
+              // A truncated frame is not a reason to tear the session down; the next one lands.
+            }
+          }
+        } finally {
+          decoding = false;
+        }
+      };
+      ws.onmessage = (ev) => {
         if (typeof ev.data === 'string') {
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === 'tabs') {
               const list: Tab[] = msg.tabs ?? [];
-              setTabs(list);
               const active = list.find((t: Tab) => t.active);
+              const nextActive = active?.id ?? '';
+              if (nextActive !== activeTabIdRef.current) {
+                activeTabIdRef.current = nextActive;
+                clearCanvas();
+              }
+              setTabs(list);
               if (active) {
                 activeTabUrlRef.current = active.url;
                 if (!urlOpenRef.current) setUrl(active.url);
@@ -110,52 +167,26 @@ export function BrowserView({ onClose }: { onClose: () => void }) {
             }
             if (msg.type === 'error') {
               setNotice(msg.message);
-              // Input errors can leave a perfectly good last frame on screen; only
-              // replace it when Chrome never produced a frame in the first place.
               if (drawn === 0) setStatus('error');
             }
           } catch {}
           return;
         }
-        const buf = ev.data as ArrayBuffer;
-        if (buf.byteLength < 5) return;
-        try {
-          const metaLen = new DataView(buf).getUint32(0, true);
-          const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
-          const jpeg = new Uint8Array(buf, 4 + metaLen);
-          sizeRef.current = { w: meta.w || sizeRef.current.w, h: meta.h || sizeRef.current.h };
-          // Decoding is async, so a slow frame can land after a newer one. Stamp each
-          // frame and refuse to paint anything older than what is already on screen.
-          const mine = ++seq;
-          const bmp = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }));
-          if (mine < drawn) {
-            bmp.close();
-            return;
-          }
-          drawn = mine;
-          const canvas = canvasRef.current;
-          if (!canvas) {
-            bmp.close();
-            return;
-          }
-          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-            canvas.width = bmp.width;
-            canvas.height = bmp.height;
-          }
-          canvas.getContext('2d')?.drawImage(bmp, 0, 0);
-          bmp.close();
-          setStatus('live');
-        } catch {
-          // A truncated frame is not a reason to tear the session down; the next one lands.
-        }
+        pendingBinary = ev.data as ArrayBuffer;
+        void decodePending();
       };
       ws.onopen = () => {
         attempt = 0;
-        setStatus('live');
+        activeTabIdRef.current = '';
+        clearCanvas();
+        setStatus('connecting');
       };
       ws.onerror = () => setNotice('could not reach the browser');
       ws.onclose = () => {
         wsRef.current = null;
+        pendingBinary = null;
+        activeTabIdRef.current = '';
+        clearCanvas();
         if (closed) return;
         // Chrome or the server restarting should heal on its own; the pane is the whole
         // point and "close and reopen" is a bad answer on a phone.

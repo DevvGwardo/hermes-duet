@@ -34,6 +34,11 @@ test('same-origin matches origin host, rejects mismatches and garbage', () => {
   expect(sameOrigin(garbage)).toBe(false);
 });
 
+test('same-origin rejects a scheme mismatch on the same host', () => {
+  const req = new Request('https://duet.test/api/x', { headers: { host: 'duet.test', origin: 'http://duet.test' } });
+  expect(sameOrigin(req)).toBe(false);
+});
+
 test('isHttps honors scheme and proxy headers', () => {
   expect(isHttps(new Request('https://x/'))).toBe(true);
   expect(isHttps(new Request('http://x/'))).toBe(false);

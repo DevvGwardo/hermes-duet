@@ -169,7 +169,7 @@ UNITFILE
     if has_unit; then systemctl --user restart hermes-duet.service && echo "Restarted hermes-duet.service";
     else launchctl kickstart -k "gui/$(id -u)/$LABEL" && echo "Restarted $LABEL"; fi ;;
   logs)
-    if has_unit; then journalctl --user -u hermes-duet.service -n "${2:-80}" -f;
+    if has_unit; then tail -n "${2:-80}" -f "$LOGDIR/server.log";
     else tail -n "${2:-80}" -f "$LOGDIR/server.log"; fi ;;
   rotate-logs)
     # Copytruncate, not rename: launchd and systemd hold the file open, so a renamed log leaves the service writing

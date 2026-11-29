@@ -143,6 +143,9 @@ LEFT JOIN tasks t ON fts_assets.kind = 'task' AND t.id = fts_assets.ref_id
 LEFT JOIN files f ON fts_assets.kind = 'file' AND f.id = fts_assets.ref_id
 LEFT JOIN pages p ON fts_assets.kind = 'page' AND p.id = fts_assets.ref_id
 WHERE fts_assets MATCH ?
+  AND ((fts_assets.kind = 'task' AND t.id IS NOT NULL)
+    OR (fts_assets.kind = 'file' AND f.id IS NOT NULL)
+    OR (fts_assets.kind = 'page' AND p.id IS NOT NULL))
 ORDER BY bm25(fts_assets)
 LIMIT ?`;
 
@@ -170,6 +173,11 @@ function assetRowsFor(database: Database, match: string, limit: number): Row[] {
     joins.push(`LEFT JOIN pages p ON fts_assets.kind = 'page' AND p.id = fts_assets.ref_id`);
   }
   const createdExpr = cols.length ? `coalesce(${cols.join(', ')}, 0)` : '0';
+  const exists = [
+    tables.has('tasks') ? "(fts_assets.kind = 'task' AND t.id IS NOT NULL)" : null,
+    tables.has('files') ? "(fts_assets.kind = 'file' AND f.id IS NOT NULL)" : null,
+    tables.has('pages') ? "(fts_assets.kind = 'page' AND p.id IS NOT NULL)" : null,
+  ].filter(Boolean).join(' OR ');
   const sql = `
 SELECT fts_assets.ref_id AS id, fts_assets.kind AS kind, fts_assets.title AS title,
        coalesce(snippet(fts_assets, -1, '', '', ' … ', 14), '') AS snip,
@@ -177,6 +185,7 @@ SELECT fts_assets.ref_id AS id, fts_assets.kind AS kind, fts_assets.title AS tit
 FROM fts_assets
 ${joins.join('\n')}
 WHERE fts_assets MATCH ?
+  AND (${exists || '0'})
 ORDER BY bm25(fts_assets)
 LIMIT ?`;
   return database.query<Row, [string, number]>(sql).all(match, limit);

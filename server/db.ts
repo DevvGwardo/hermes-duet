@@ -38,10 +38,19 @@ function backupBeforeMigration(from: number) {
   const tables = db.query<{ n: number }, []>(`SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table' AND name = 'items'`).get()?.n ?? 0;
   if (!tables) return;
   try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const checkpoint = db.query<{ busy: number }, []>('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    if (checkpoint?.busy) throw new Error('WAL checkpoint is busy; refusing to migrate without a complete backup');
     const dir = join(config.dataDir, 'backups');
     mkdirSync(dir, { recursive: true });
-    copyFileSync(src, join(dir, `duet-v${from}-${new Date().toISOString().replace(/[:.]/g, '-')}.db`));
+    const backup = join(dir, `duet-v${from}-${new Date().toISOString().replace(/[:.]/g, '-')}.db`);
+    copyFileSync(src, backup);
+    const verify = new Database(backup);
+    try {
+      const check = verify.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
+      if (check?.quick_check !== 'ok') throw new Error('backup verification failed');
+    } finally {
+      verify.close();
+    }
     // Keep the three most recent; older copies are the ones nobody would reach for.
     const stale = readdirSync(dir)
       .filter((f) => f.startsWith('duet-v') && f.endsWith('.db'))
@@ -49,7 +58,7 @@ function backupBeforeMigration(from: number) {
       .slice(0, -3);
     for (const f of stale) rmSync(join(dir, f), { force: true });
   } catch (e: any) {
-    console.error('[db] could not back up before migrating', e?.message ?? e);
+    throw new Error(`could not create a verified backup before migrating: ${e?.message ?? e}`);
   }
 }
 
@@ -348,6 +357,7 @@ const itemsBriefsSince = db.query<{ json: string }, [number]>(
   `SELECT json FROM items WHERE kind = 'card' AND json_extract(json, '$.card.type') = 'brief' AND created_at >= ? ORDER BY created_at`,
 );
 const itemsByTask = db.query<{ json: string }, [string]>('SELECT json FROM items WHERE task_id = ? ORDER BY created_at');
+const itemsAssistantByRun = db.query<{ json: string }, [string]>(`SELECT json FROM items WHERE run_id = ? AND kind = 'assistant' ORDER BY created_at, id`);
 
 export const items = {
   save(item: Item) {
@@ -405,6 +415,9 @@ export const items = {
   byTask(taskId: string): Item[] {
     return parseRows<Item>(itemsByTask.all(taskId));
   },
+  assistantSegments(runId: string): Item[] {
+    return parseRows<Item>(itemsAssistantByRun.all(runId));
+  },
   channelOf(id: string): string {
     return items.get(id)?.channel_id ?? GENERAL_CHANNEL;
   },
@@ -417,7 +430,8 @@ const attachmentInsert = db.query(
 const attachmentGet = db.query<AttachmentRow, [string]>(
   'SELECT id, item_id, filename, mime, size, path, created_at FROM attachments WHERE id = ?',
 );
-const attachmentLink = db.query('UPDATE attachments SET item_id = ? WHERE id = ?');
+const attachmentLink = db.query('UPDATE attachments SET item_id = ? WHERE id = ? AND item_id IS NULL');
+const attachmentParent = db.query<{ one: number }, [string]>('SELECT 1 AS one FROM items WHERE id = ?');
 export interface AttachmentRow {
   id: string;
   filename: string;
@@ -438,8 +452,12 @@ export const attachments = {
   },
   /** Record which message carried each upload, so it can be listed and cleaned up with the thread. */
   link(ids: string[], itemId: string) {
+    if (!ids.length) return;
     tx(() => {
-      for (const id of ids) attachmentLink.run(itemId, id);
+      if (!attachmentParent.get(itemId)) throw new UserError('attachment parent item not found', 400);
+      for (const id of ids) {
+        if (attachmentLink.run(itemId, id).changes !== 1) throw new UserError('upload is already attached or missing', 409);
+      }
     });
   },
 };
@@ -508,6 +526,8 @@ export const tasks = {
 const fileInsert = db.query('INSERT INTO files(id, path, created_at, json) VALUES (?, ?, ?, ?)');
 const fileGet = db.query<{ json: string; path: string }, [string]>('SELECT json, path FROM files WHERE id = ?');
 const filesAll = db.query<{ json: string }, []>('SELECT json FROM files ORDER BY created_at DESC LIMIT 200');
+const filesBefore = db.query<{ json: string }, [number, number, string, number]>('SELECT json FROM files WHERE created_at < ? OR (created_at = ? AND id < ?) ORDER BY created_at DESC, id DESC LIMIT ?');
+const filesHasOlder = db.query<{ one: number }, []>('SELECT 1 AS one FROM files LIMIT 1 OFFSET 200');
 const fileUpdate = db.query('UPDATE files SET json = ? WHERE id = ?');
 export const files = {
   add(entry: FileEntry, path: string) {
@@ -532,6 +552,16 @@ export const files = {
   },
   all(): FileEntry[] {
     return parseRows<FileEntry>(filesAll.all());
+  },
+  hasOlder(): boolean {
+    return !!filesHasOlder.get();
+  },
+  before(id: string, limit = 40): { files: FileEntry[]; has_more: boolean } {
+    const ref = files.get(id);
+    if (!ref) return { files: [], has_more: false };
+    const n = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = parseRows<FileEntry>(filesBefore.all(ref.entry.created_at, ref.entry.created_at, ref.entry.id, n + 1));
+    return { files: rows.slice(0, n), has_more: rows.length > n };
   },
 };
 

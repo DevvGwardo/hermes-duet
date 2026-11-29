@@ -13,7 +13,7 @@ import { channelInput, channelPatch } from './channels';
 import { encodedPath, encodingHeaders, preferredEncoding } from './compress';
 import { createPairCode, deviceCookie, deviceFor, internalToken, isHttps, pairBlocked, redeemPairCode, sameOrigin } from './auth';
 import * as browser from './browser';
-import { broadcast, sseResponse } from './bus';
+import { broadcast, currentEventSeq, sseResponse } from './bus';
 import { listConnectors, testConnector } from './connectors';
 import { config } from './config';
 import { MAX_EDIT_BYTES } from '../shared/edit';
@@ -27,14 +27,14 @@ import { idempotencyKey, idempotentInflight, idempotentItem, limits, rememberIde
 import { HARD_BLOCKS } from './safety';
 import { presence } from './presence';
 import { hasSubscriptions, notify, publicKey, saveSubscription } from './push';
-import { abortActiveRuns, actOnCard, agentState, cancelTask, checkHermesHealth, confirmTask, deliverableAction, deliverableApproval, executeTool, moveTaskChannel, recoverOrphans, removeRoutine, reopenTask, runBrief, runCheckin, runRoutineNow, saveRoutine, setRoutineEnabled, startConnectorWatch, startHermesWatch, startUserTask, steerTask, stopMain, stopPage, submitSystem, submitUser } from './runner';
+import { abortActiveRuns, actOnCard, activeRuns, agentState, cancelTask, checkHermesHealth, confirmTask, deliverableAction, deliverableApproval, executeTool, moveTaskChannel, recoverOrphans, removeRoutine, reopenTask, runBrief, runCheckin, runRoutineNow, saveRoutine, setRoutineEnabled, startConnectorWatch, startHermesWatch, startUserTask, steerTask, stopMain, stopPage, submitSystem, submitUser } from './runner';
 import { ftsQuery, search } from './search';
 import { startScheduler } from './scheduler';
 import { suggestedConnectors } from './suggestions';
 import { trustRuleFromInput } from './trust';
 import { downloadsPrompt, inboundIp, meetingPrompt, webhookMatches, webhookPrompt, type WatchedFile } from './triggers';
 import { checkMeetings, meetingPrepEnabled, recordWebhook, recordWebhookIp, startFolderWatch, webhookIpReady, webhookReady, webhookToken } from './triggers-runtime';
-import { MAX_UPLOAD_BYTES, checkBodySize, deleteUnlinkedUpload, isAudioMime, normalizeMime, prune, saveUpload, uploadDir } from './uploads';
+import { MAX_UPLOAD_BYTES, checkBodySize, deleteUnlinkedUpload, isAudioMime, normalizeMime, prune, saveStagedUpload, saveUpload, uploadDir } from './uploads';
 import { parseMultipartCapped, type MultipartResult } from './multipart';
 import { readLogin, vaults } from './vault';
 
@@ -209,6 +209,7 @@ const API_METHODS: [RegExp, string[]][] = [
   [/^\/api\/runs\/stop$/, ['POST']],
   [/^\/api\/pages\/[\w-]+$/, ['DELETE']],
   [/^\/api\/files\/[\w-]+\/meta$/, ['GET']],
+  [/^\/api\/files$/, ['GET']],
   [/^\/api\/files\/[\w-]+$/, ['GET']],
   [/^\/api\/files\/[\w-]+\/versions$/, ['POST']],
   [/^\/api\/settings$/, ['PUT']],
@@ -256,6 +257,7 @@ const APP_CSP = [
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
+  "frame-ancestors 'none'",
 ].join('; ');
 
 /** Strip local paths, URLs/ports, markup and stack fragments from route-specific error responses. */
@@ -332,9 +334,11 @@ async function withIdempotentBody<T>(
 
 function resolveAttachments(raw: unknown): { ids: string[]; rows: AttachmentRow[] } | { error: Response } {
   if (raw && !Array.isArray(raw)) return { error: err(400, 'attachment_ids must be a list') };
-  const ids = Array.isArray(raw) ? raw.slice(0, 6).map(String) : [];
+  const ids = Array.isArray(raw) ? raw.map(String) : [];
+  if (ids.length > 6) return { error: err(400, 'up to six files per message') };
   const rows = ids.map((id) => attachments.get(id)).filter((r): r is AttachmentRow => !!r);
   if (rows.length !== ids.length) return { error: err(400, 'unknown attachment') };
+  if (rows.some((r) => r.item_id !== null)) return { error: err(409, 'an upload is already attached to another message') };
   return { ids, rows };
 }
 
@@ -452,6 +456,7 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
       const finishedTasks = recentTasks.filter((t) => ['done', 'failed', 'cancelled'].includes(t.status));
       const oldestFinishedAt = finishedTasks.length ? Math.min(...finishedTasks.map((t) => t.updated_at)) : Date.now() - 7 * 86400_000;
       const snap: Snapshot = {
+        event_seq: currentEventSeq(),
         items: page.items,
         has_more: page.has_more,
         pending: items.pendingCards(),
@@ -459,6 +464,7 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
         has_more_tasks: tasks.hasOlder(oldestFinishedAt),
         routines: routines.all(),
         files: files.all(),
+        has_more_files: files.hasOlder(),
         pages: pages.all(),
         channels: channels.all(),
         trust_rules: trustRules.all(),
@@ -659,8 +665,7 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
           if (!t) return err(400, 'empty message');
           if (t.length > MAX_MESSAGE) return err(400, 'message too long');
           const note = attachmentNote(rows);
-          const item = submitUser(t, note ? `${t}${note}` : undefined, channel_id, rows.map(toAttachment));
-          if (rows.length) attachments.link(ids, item.id);
+          const item = submitUser(t, note ? `${t}${note}` : undefined, channel_id, rows.map(toAttachment), ids);
           remember(item.id);
           return json({ item });
         },
@@ -691,8 +696,7 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
           const t = String(text ?? '').trim() || (rows.length ? 'Look at the file I attached.' : '');
           if (!t) return err(400, 'empty message');
           if (t.length > MAX_MESSAGE) return err(400, 'message too long');
-          const started = startUserTask(t, channel_id, rows.map(toAttachment), attachmentNote(rows));
-          if (rows.length) attachments.link(ids, started.item.id);
+          const started = startUserTask(t, channel_id, rows.map(toAttachment), attachmentNote(rows), ids);
           remember(started.item.id);
           return json(started);
         },
@@ -705,10 +709,21 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
       if (limited) return limited;
       // Same ceiling as uploads.ts, enforced while streaming so chunked bodies are bounded too.
       if (tooLarge(req, MAX_UPLOAD_BYTES)) return err(413, 'that file is too large');
-      const parsed = await readMultipart(req, ['file'], 'send the file in a "file" field');
-      if ('error' in parsed) return parsed.error;
-      const { bytes, mp } = parsed;
-      return json({ attachment: saveUpload({ bytes, mime: normalizeMime(mp.fields.mime ?? mp.file!.mime), filename: String(mp.fields.name ?? mp.file!.filename) }) });
+      let mp: MultipartResult;
+      try {
+        mp = await parseMultipartCapped(req.body!, req.headers.get('content-type'), MAX_UPLOAD_BYTES, ['file'], join(uploadDir(), 'incoming'));
+      } catch (e) {
+        if (e instanceof UserError && e.status === 413) return err(413, e.message);
+        return err(400, 'send the file in a "file" field');
+      }
+      if (!mp.file) return err(400, 'send the file in a "file" field');
+      return json({
+        attachment: saveStagedUpload({
+          path: mp.file.path,
+          mime: normalizeMime(mp.fields.mime ?? mp.file.mime),
+          filename: String(mp.fields.name ?? mp.file.filename),
+        }),
+      });
     }
     const uploadMatch = path.match(/^\/api\/uploads\/([\w-]+)$/);
     if (uploadMatch && req.method === 'GET') return serveUpload(req, uploadMatch[1]);
@@ -899,6 +914,7 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
     }
     const gatewaySelect = path.match(/^\/api\/gateways\/([\w-]+)\/select$/);
     if (gatewaySelect && req.method === 'POST') {
+      if (activeRuns().length) return err(409, 'finish or stop active work before switching gateways');
       const state = gateways.select(gatewaySelect[1]);
       broadcast({ type: 'gateways', gateways: state });
       void checkHermesHealth();
@@ -906,6 +922,7 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
     }
     const gatewayMatch = path.match(/^\/api\/gateways\/([\w-]+)$/);
     if (gatewayMatch && req.method === 'DELETE') {
+      if (activeRuns().length) return err(409, 'finish or stop active work before removing a gateway');
       const state = gateways.remove(gatewayMatch[1]);
       broadcast({ type: 'gateways', gateways: state });
       void checkHermesHealth();
@@ -917,6 +934,11 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
       return json({ ok: true });
     }
 
+    if (path === '/api/files' && req.method === 'GET') {
+      const before = url.searchParams.get('before') ?? '';
+      const limit = Number(url.searchParams.get('limit') ?? 40) || 40;
+      return json(files.before(before, limit));
+    }
     const fileMetaMatch = path.match(/^\/api\/files\/([\w-]+)\/meta$/);
     if (fileMetaMatch && req.method === 'GET') {
       const f = files.get(fileMetaMatch[1]);
@@ -956,6 +978,8 @@ export async function handleApp(req: Request, server?: any): Promise<Response> {
     // ---- interactive deliverables: buttons inside a delivered dashboard ----
     const deliverable = path.match(/^\/api\/deliverables\/([\w-]+)\/(action|approval)$/);
     if (deliverable && req.method === 'POST') {
+      const limited = tooMany(limits.deliverableActions, device, 'deliverable actions');
+      if (limited) return limited;
       const file = files.get(deliverable[1]);
       if (!file) return err(404, 'no such file');
       const bodyIn = await body<Record<string, unknown>>(req);
@@ -1040,7 +1064,7 @@ const DELIVERABLE_BRIDGE = `<script>(function(){
     },
     requestApproval:function(data){
       var d=data||{};
-      post('approval',{title:String(d.title||'').slice(0,140),summary:String(d.summary||'').slice(0,4000),action_label:String(d.action_label||'').slice(0,30)});
+      post('approval',{title:String(d.title||'').slice(0,140),summary:String(d.summary||'').slice(0,4000),action_label:String(d.action_label||'').slice(0,30),action:typeof d.action==='string'?d.action:undefined,destination:typeof d.destination==='string'?d.destination:undefined,recipients:Array.isArray(d.recipients)?d.recipients:undefined,draft:typeof d.draft==='string'?d.draft:undefined,content:typeof d.content==='string'?d.content:undefined,url:typeof d.url==='string'?d.url:undefined});
     }
   };
   document.documentElement.setAttribute('data-duet','1');
@@ -1170,7 +1194,20 @@ async function serveFile(id: string, download: boolean): Promise<Response> {
     'content-security-policy': 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals; frame-ancestors \'self\'',
   };
   if (download) headers['content-disposition'] = `attachment; filename="${f.entry.name.replace(/["\\\r\n]/g, '_')}"`;
-  else if (f.entry.mime === 'text/html') return new Response(readFileSync(f.path, 'utf8') + LINK_SHIM + DELIVERABLE_BRIDGE, { headers });
+  else if (f.entry.mime === 'text/html') {
+    const source = Readable.toWeb(createReadStream(f.path)) as unknown as ReadableStream<Uint8Array>;
+    const html = source.pipeThrough(
+      new TransformStream({
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+        },
+        flush(controller) {
+          controller.enqueue(new TextEncoder().encode(LINK_SHIM + DELIVERABLE_BRIDGE));
+        },
+      }),
+    );
+    return new Response(html, { headers });
+  }
   return new Response(fileBody(f.path), { headers });
 }
 
@@ -1229,13 +1266,26 @@ async function serveStatic(req: Request, path: string): Promise<Response> {
   });
 }
 
+function redactEndpoint(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return '<configured endpoint>';
+  }
+}
+
 /** Setup checks for `hermes-duet doctor`. Never returns secret values. */
 async function doctor() {
   const checks: { name: string; ok: boolean; detail: string; info?: boolean }[] = [];
   const add = (name: string, ok: boolean, detail: string, info = false) => checks.push({ name, ok, detail, info });
   add('web app built', existsSync(join(config.webDir, 'index.html')), existsSync(join(config.webDir, 'index.html')) ? config.webDir : 'run: bun run build');
   const up = await hermes.health();
-  add('Hermes gateway reachable', up, up ? config.hermesUrl : `nothing answering at ${config.hermesUrl}`);
+  add('Hermes gateway reachable', up, up ? redactEndpoint(config.hermesUrl) : `nothing answering at ${redactEndpoint(config.hermesUrl)}`);
   if (!hermes.hasKey()) add('Hermes API key', false, 'set API_SERVER_KEY in ~/.hermes/.env or DUET_HERMES_KEY');
   else if (up) {
     const auth = await hermes.checkAuth();
@@ -1261,7 +1311,7 @@ async function doctor() {
     'speech-to-text (STT)',
     audio.stt.kind !== 'none',
     audio.stt.kind === 'http'
-      ? `${audio.stt.url.split('?')[0]} (model: ${audio.stt.model})`
+      ? `${redactEndpoint(audio.stt.url)} (model: ${audio.stt.model})`
       : audio.stt.kind === 'cmd'
         ? `command: ${audio.stt.cmd}`
         : audio.stt.reason,
@@ -1271,7 +1321,7 @@ async function doctor() {
     'text-to-speech (TTS)',
     audio.tts.kind !== 'none',
     audio.tts.kind === 'http'
-      ? `${audio.tts.url.split('?')[0]} (model: ${audio.tts.model}, voice: ${audio.tts.voice})`
+      ? `${redactEndpoint(audio.tts.url)} (model: ${audio.tts.model}, voice: ${audio.tts.voice})`
       : audio.tts.kind === 'cmd'
         ? `command: ${audio.tts.cmd}`
         : audio.tts.kind === 'say'
@@ -1346,7 +1396,8 @@ export async function handleInternal(req: Request): Promise<Response> {
     if (url.pathname === '/internal/devices' && req.method === 'GET') return json({ devices: devices.all() });
     const revokeMatch = url.pathname.match(/^\/internal\/devices\/([\w-]+)\/revoke$/);
     if (revokeMatch && req.method === 'POST') {
-      // A lost or replaced phone: its cookie stops working and it stops receiving pushes.
+      // A lost or replaced phone: its cookie, pushes, and live browser sockets stop immediately.
+      closeBrowserSockets(revokeMatch[1]);
       return devices.revoke(revokeMatch[1]) ? json({ ok: true }) : err(404, 'no such device');
     }
     if (url.pathname === '/internal/doctor' && req.method === 'GET') return json(await doctor());
@@ -1380,6 +1431,16 @@ export async function handleInternal(req: Request): Promise<Response> {
 let appServer: HttpServer | null = null;
 let internalServer: HttpServer | null = null;
 let browserWss: WebSocketServer | null = null;
+const browserSockets = new Map<string, Set<WsSocket>>();
+
+function closeBrowserSockets(deviceId: string) {
+  for (const ws of browserSockets.get(deviceId) ?? []) {
+    try {
+      ws.close(1008, 'device revoked');
+    } catch {}
+  }
+  browserSockets.delete(deviceId);
+}
 
 /**
  * Compress a JSON response once the route has built it. Static files ride the precompressed siblings in
@@ -1404,9 +1465,11 @@ export async function compressJson(req: Request, pending: Promise<Response>): Pr
 }
 
 function toWebRequest(nodeReq: IncomingMessage, nodeRes?: ServerResponse): Request {
-  const proto = (nodeReq.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || 'http';
-  const host = (nodeReq.headers.host as string) || `127.0.0.1:${config.port}`;
-  const url = new URL(nodeReq.url || '/', `${proto}://${host}`);
+  const forwardedProto = (nodeReq.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim();
+  const proto = forwardedProto === 'https' ? 'https:' : 'http:';
+  const host = ((nodeReq.headers.host as string) || `127.0.0.1:${config.port}`).trim();
+  if (!host || /[\s\\/@]/.test(host)) throw new UserError('bad host header', 400);
+  const url = new URL(nodeReq.url || '/', `${proto}//${host}`);
   const headers = new Headers();
   for (const [k, v] of Object.entries(nodeReq.headers)) {
     if (v === undefined) continue;
@@ -1460,7 +1523,21 @@ async function sendWebResponse(res: Response, nodeRes: ServerResponse): Promise<
         break;
       }
       if (!nodeRes.write(value)) {
-        await new Promise<void>((resolve) => nodeRes.once('drain', resolve));
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            nodeRes.off('drain', done);
+            nodeRes.off('close', done);
+            nodeRes.off('error', done);
+            resolve();
+          };
+          nodeRes.once('drain', done);
+          nodeRes.once('close', done);
+          nodeRes.once('error', done);
+          if (nodeRes.destroyed || nodeRes.writableEnded) done();
+        });
       }
     }
   } catch {
@@ -1471,7 +1548,12 @@ async function sendWebResponse(res: Response, nodeRes: ServerResponse): Promise<
   }
 }
 
-function attachBrowserSocket(ws: WsSocket) {
+function attachBrowserSocket(ws: WsSocket, deviceId: string) {
+  const sockets = browserSockets.get(deviceId) ?? new Set<WsSocket>();
+  sockets.add(ws);
+  browserSockets.set(deviceId, sockets);
+  let inputWindow = Date.now();
+  let inputCount = 0;
   if (process.env.DUET_CHROME_DEBUG) console.error('[ws] open', JSON.stringify({ kind: 'browser' }));
   const stopFrame = browser.onFrame((f) => {
     // A phone on a bad link must never make the server buffer megabytes of stale frames:
@@ -1501,6 +1583,15 @@ function attachBrowserSocket(ws: WsSocket) {
     } catch {}
   });
   ws.on('message', async (raw: RawData) => {
+    const now = Date.now();
+    if (now - inputWindow >= 1000) {
+      inputWindow = now;
+      inputCount = 0;
+    }
+    if (++inputCount > 300) {
+      ws.close(1008, 'too many input events');
+      return;
+    }
     let evt: any;
     try {
       const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : new TextDecoder().decode(raw as ArrayBuffer);
@@ -1520,14 +1611,25 @@ function attachBrowserSocket(ws: WsSocket) {
   ws.on('close', () => {
     stopFrame();
     stopTabs();
+    sockets.delete(ws);
+    if (sockets.size === 0) browserSockets.delete(deviceId);
   });
 }
 
 export function startServers() {
   if (appServer && internalServer) return { appServer, internalServer };
-  browserWss = new WebSocketServer({ noServer: true });
+  browserWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   appServer = createServer((nodeReq, nodeRes) => {
-    const req = toWebRequest(nodeReq, nodeRes);
+    let req: Request;
+    try {
+      req = toWebRequest(nodeReq, nodeRes);
+    } catch {
+      if (!nodeRes.headersSent) {
+        nodeRes.statusCode = 400;
+        nodeRes.end('Bad request');
+      }
+      return;
+    }
     const srv = { requestIP: () => ({ address: nodeReq.socket.remoteAddress ?? '' }) };
     compressJson(req, handleApp(req, srv))
       .then((res) => sendWebResponse(res, nodeRes))
@@ -1541,10 +1643,17 @@ export function startServers() {
         }
       });
   });
-  appServer.requestTimeout = 0;
+  appServer.requestTimeout = 30_000;
 
   appServer.on('upgrade', async (nodeReq, socket, head) => {
-    const req = toWebRequest(nodeReq);
+    let req: Request;
+    try {
+      req = toWebRequest(nodeReq);
+    } catch {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const pathname = new URL(req.url).pathname.replace(/\/+$/, '') || '/';
     if (pathname !== '/api/browser/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
@@ -1562,13 +1671,22 @@ export function startServers() {
       socket.destroy();
       return;
     }
-    browserWss!.handleUpgrade(nodeReq, socket, head, (ws: WsSocket) => attachBrowserSocket(ws));
+    browserWss!.handleUpgrade(nodeReq, socket, head, (ws: WsSocket) => attachBrowserSocket(ws, device));
   });
 
   appServer.listen(config.port, config.host);
 
   internalServer = createServer((nodeReq, nodeRes) => {
-    const req = toWebRequest(nodeReq, nodeRes);
+    let req: Request;
+    try {
+      req = toWebRequest(nodeReq, nodeRes);
+    } catch {
+      if (!nodeRes.headersSent) {
+        nodeRes.statusCode = 400;
+        nodeRes.end('Bad request');
+      }
+      return;
+    }
     handleInternal(req)
       .then((res) => sendWebResponse(res, nodeRes))
       .catch((e) => {
@@ -1601,7 +1719,7 @@ export function startServers() {
   startConnectorWatch();
   startScheduler();
   startTriggerLoops();
-  console.log(`[hermes-duet] app http://${config.host}:${config.port}  internal http://127.0.0.1:${config.internalPort}  hermes ${config.hermesUrl}`);
+  console.log(`[hermes-duet] app http://${config.host}:${config.port}  internal http://127.0.0.1:${config.internalPort}  hermes ${redactEndpoint(config.hermesUrl)}`);
   return { appServer, internalServer };
 }
 

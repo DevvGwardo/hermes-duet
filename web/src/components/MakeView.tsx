@@ -3,7 +3,7 @@ import { shelf } from '../../../shared/shelf';
 import type { FileEntry, Page, Task } from '../../../shared/types';
 import { api } from '../api';
 import { previousPageVersion, visibleFiles } from '../edit';
-import { useStore } from '../store';
+import { appendOlderFiles, useStore } from '../store';
 import { Icon, bytesLabel, dayLabel, fileIcon, relLabel, timeLabel } from '../ui';
 
 const STARTERS = [
@@ -15,11 +15,28 @@ const STARTERS = [
 
 export function MakeView({ onStart, onOpenFile, onCompare }: { onStart: (prompt: string) => void; onOpenFile: (id: string) => void; onCompare?: (current: string, previous: string) => void }) {
   const files = useStore((s) => s.files);
+  const hasMoreFiles = useStore((s) => s.hasMoreFiles);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [fileErr, setFileErr] = useState('');
   const pages = useStore((s) => s.pages);
   const tasks = useStore((s) => s.tasks);
   // A file the user edited is replaced by its newest version, so the list shows the edit once. `shelf` still
   // decides which standing-page version is current; this only hides a file its own edit superseded.
   const shown = visibleFiles(shelf(files, pages.map((p) => p.id)));
+  async function loadOlderFiles() {
+    const oldest = files[files.length - 1];
+    if (!oldest || loadingFiles) return;
+    setLoadingFiles(true);
+    setFileErr('');
+    try {
+      const page = await api.olderFiles(oldest.id);
+      appendOlderFiles(page.files, page.has_more);
+    } catch (e: any) {
+      setFileErr(e?.message ?? 'Could not load older files.');
+    } finally {
+      setLoadingFiles(false);
+    }
+  }
   return (
     <div className="pane make-pane">
       {pages.length > 0 && (
@@ -83,6 +100,12 @@ export function MakeView({ onStart, onOpenFile, onCompare }: { onStart: (prompt:
             })}
           </ul>
         )}
+        {hasMoreFiles && (
+          <button className="btn btn-ghost small" onClick={() => void loadOlderFiles()} disabled={loadingFiles}>
+            {loadingFiles ? 'Loading…' : 'Load older files'}
+          </button>
+        )}
+        {fileErr && <p className="card-error" role="alert">{fileErr}</p>}
       </section>
     </div>
   );

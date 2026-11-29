@@ -30,6 +30,7 @@ export function Viewer({ fileId, compareId, onClose }: { fileId: string; compare
     setEditErr(null);
     setNote(null);
     setShowPreview(false);
+    setPendingAction(null);
   }, [fileId]);
   const storeFile = useStore((s) => s.files.find((f) => f.id === currentId));
   const [fetchedFile, setFetchedFile] = useState<FileEntry | null>(null);
@@ -47,6 +48,8 @@ export function Viewer({ fileId, compareId, onClose }: { fileId: string; compare
   const [showPreview, setShowPreview] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [svgPreviewUrl, setSvgPreviewUrl] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<{ action: string; payload: unknown } | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
   const frame = useRef<HTMLIFrameElement | null>(null);
   const dialog = useRef<HTMLDivElement | null>(null);
   useDialogTrap(dialog, () => attemptClose());
@@ -154,13 +157,20 @@ export function Viewer({ fileId, compareId, onClose }: { fileId: string; compare
       if (msg.type === 'duet_action') {
         const action = String(msg.data?.action ?? '').slice(0, 64);
         if (!action) return;
-        api
-          .deliverableAction(currentId, action, msg.data?.payload)
-          .then(() => setNote(`Sent “${action}” to Hermes.`))
-          .catch((err) => setNote(err?.message ?? 'That did not go through.'));
+        setPendingAction({ action, payload: msg.data?.payload });
       } else if (msg.type === 'duet_approval') {
         api
-          .deliverableApproval(currentId, { title: msg.data?.title, summary: msg.data?.summary, action_label: msg.data?.action_label })
+          .deliverableApproval(currentId, {
+            title: msg.data?.title,
+            summary: msg.data?.summary,
+            action_label: msg.data?.action_label,
+            action: msg.data?.action,
+            destination: msg.data?.destination,
+            recipients: msg.data?.recipients,
+            draft: msg.data?.draft,
+            content: msg.data?.content,
+            url: msg.data?.url,
+          })
           .then(() => setNote('Approval card posted. Check Needs you.'))
           .catch((err) => setNote(err?.message ?? 'Could not post that approval.'));
       }
@@ -168,6 +178,20 @@ export function Viewer({ fileId, compareId, onClose }: { fileId: string; compare
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [currentId]);
+
+  async function confirmDeliverableAction() {
+    if (!pendingAction || actionBusy) return;
+    setActionBusy(true);
+    try {
+      await api.deliverableAction(currentId, pendingAction.action, pendingAction.payload);
+      setNote(`Sent “${pendingAction.action}” to Hermes.`);
+      setPendingAction(null);
+    } catch (e: any) {
+      setNote(e?.message ?? 'That did not go through.');
+    } finally {
+      setActionBusy(false);
+    }
+  }
 
   function print() {
     const win = frame.current?.contentWindow;
@@ -275,6 +299,17 @@ export function Viewer({ fileId, compareId, onClose }: { fileId: string; compare
         {note && (
           <div className="viewer-note" onClick={() => setNote(null)}>
             {note}
+          </div>
+        )}
+        {pendingAction && (
+          <div className="viewer-note" role="alert">
+            <span>Run “{pendingAction.action}” with Hermes?</span>
+            <button className="btn btn-ghost small" onClick={() => setPendingAction(null)} disabled={actionBusy}>
+              Cancel
+            </button>
+            <button className="btn btn-primary small" onClick={() => void confirmDeliverableAction()} disabled={actionBusy}>
+              {actionBusy ? 'Sending…' : 'Confirm'}
+            </button>
           </div>
         )}
         {kind === 'none' ? (

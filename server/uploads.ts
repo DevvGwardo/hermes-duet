@@ -1,6 +1,6 @@
 // Files the user hands over from the composer: a photo of a receipt, a screenshot, a PDF, a voice memo. Uploads are
 // stored under data/uploads with a generated name and 0600, and stay on this machine.
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { type Attachment, attachmentKind } from '../shared/types';
 import { config } from './config';
@@ -9,6 +9,8 @@ import { UserError } from './errors';
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const ORPHAN_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_ORPHAN_UPLOADS = 100;
+export const MAX_ORPHAN_UPLOAD_BYTES = 1024 * 1024 * 1024;
 
 /**
  * What we accept, and the extension it is stored as. The extension is chosen from this table and never from the
@@ -82,16 +84,48 @@ export const uploadDir = () => join(config.dataDir, 'uploads');
  * Store one upload and register it. `id` is generated here, so two files with the same name never collide and the
  * stored path never contains anything from the request.
  */
+export function saveStagedUpload(input: { path: string; mime: string; filename?: string }): Attachment {
+  const mime = normalizeMime(input.mime);
+  const size = statSync(input.path).size;
+  checkUpload(mime, size);
+  const outstanding = db.query<{ n: number; bytes: number }, []>('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM attachments WHERE item_id IS NULL').get();
+  if ((outstanding?.n ?? 0) >= MAX_ORPHAN_UPLOADS || (outstanding?.bytes ?? 0) + size > MAX_ORPHAN_UPLOAD_BYTES) {
+    rmSync(input.path, { force: true });
+    throw new UserError('too many unattached uploads; send or delete existing drafts first', 507);
+  }
+  const id = newId();
+  const dir = uploadDir();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, `${id}${uploadExt(mime)}`);
+  try {
+    renameSync(input.path, path);
+    chmodSync(path, 0o600);
+    return toAttachment(attachments.add({ id, filename: displayName(input.filename, mime), mime, size, path }));
+  } catch (e) {
+    rmSync(path, { force: true });
+    throw e;
+  }
+}
+
 export function saveUpload(input: { bytes: Uint8Array; mime: string; filename?: string }): Attachment {
   const mime = normalizeMime(input.mime);
   checkUpload(mime, input.bytes.byteLength);
+  const outstanding = db.query<{ n: number; bytes: number }, []>('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM attachments WHERE item_id IS NULL').get();
+  if ((outstanding?.n ?? 0) >= MAX_ORPHAN_UPLOADS || (outstanding?.bytes ?? 0) + input.bytes.byteLength > MAX_ORPHAN_UPLOAD_BYTES) {
+    throw new UserError('too many unattached uploads; send or delete existing drafts first', 507);
+  }
   const id = newId();
   const dir = uploadDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${id}${uploadExt(mime)}`);
   writeFileSync(path, input.bytes, { mode: 0o600 });
   chmodSync(path, 0o600);
-  return toAttachment(attachments.add({ id, filename: displayName(input.filename, mime), mime, size: input.bytes.byteLength, path }));
+  try {
+    return toAttachment(attachments.add({ id, filename: displayName(input.filename, mime), mime, size: input.bytes.byteLength, path }));
+  } catch (e) {
+    rmSync(path, { force: true });
+    throw e;
+  }
 }
 
 /** Hard byte ceiling for a buffered request body the server reads whole. */

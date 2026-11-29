@@ -19,6 +19,8 @@ export function SettingsSheet({ onClose }: { onClose: () => void }) {
   const [pushMsg, setPushMsg] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  const [mutedDraft, setMutedDraft] = useState<string[]>(settings?.muted_channels ?? []);
+  const saveTail = useRef<Promise<unknown>>(Promise.resolve());
   const [maxPushes, setMaxPushes] = useState(() => String(settings?.max_pushes_per_day ?? 0));
   const [briefMsg, setBriefMsg] = useState<string | null>(null);
   const [gwName, setGwName] = useState('');
@@ -45,6 +47,10 @@ export function SettingsSheet({ onClose }: { onClose: () => void }) {
     if (settings) setMaxPushes(String(settings.max_pushes_per_day ?? 0));
   }, [settings?.max_pushes_per_day]);
 
+  useEffect(() => {
+    setMutedDraft(settings?.muted_channels ?? []);
+  }, [settings?.muted_channels?.join('|')]);
+
   // Probes run local checks on the host, so they load when the sheet opens rather than with every snapshot.
   useEffect(() => {
     api
@@ -58,7 +64,9 @@ export function SettingsSheet({ onClose }: { onClose: () => void }) {
   if (!settings) return null;
   const save = (patch: Partial<Settings>) => {
     setSaveErr(null);
-    return api.saveSettings(patch).catch((e: any) => {
+    const request = saveTail.current.then(() => api.saveSettings(patch));
+    saveTail.current = request.catch(() => undefined);
+    return request.catch((e: any) => {
       setSaveErr(e?.message ?? 'Could not save settings.');
     });
   };
@@ -185,19 +193,19 @@ export function SettingsSheet({ onClose }: { onClose: () => void }) {
               <span>Mute a channel</span>
               <div className="mute-list">
                 {channels.map((c) => {
-                  const muted = (settings.muted_channels ?? []).includes(c.id);
+                  const muted = mutedDraft.includes(c.id);
                   return (
                     <label key={c.id} className="mute-row">
                       <input
                         type="checkbox"
                         checked={muted}
-                        onChange={(e) =>
-                          save({
-                            muted_channels: e.target.checked
-                              ? [...(settings.muted_channels ?? []), c.id]
-                              : (settings.muted_channels ?? []).filter((id) => id !== c.id),
-                          })
-                        }
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? [...mutedDraft.filter((id) => id !== c.id), c.id]
+                            : mutedDraft.filter((id) => id !== c.id);
+                          setMutedDraft(next);
+                          void save({ muted_channels: next });
+                        }}
                       />
                       <span>#{c.name}</span>
                     </label>

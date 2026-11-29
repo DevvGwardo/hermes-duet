@@ -201,13 +201,12 @@ for a personal install:
 0 3 * * 0 $HOME/.local/bin/hermes-duet rotate-logs 5
 ```
 
-On systemd the unit writes the file above (in `~/.local/state/hermes-duet/server.log` by default); `hermes-duet logs`
-reads `journalctl --user -u hermes-duet`, so `tail -f "${DUET_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/hermes-duet}/server.log"`
-shows the file log directly.
+On systemd the unit writes the file above (in `~/.local/state/hermes-duet/server.log` by default), and `hermes-duet logs`
+tails that same file so application output is not hidden from the journal.
 
 ## Environment
 
-Everything is optional except the Hermes key, which the server can also read from `$HERMES_HOME/.env` (default `~/.hermes/.env`).
+Everything is optional except the Hermes key, which the server can also read from `$HERMES_HOME/.env` (default `~/.hermes/.env` on POSIX or `%LOCALAPPDATA%\hermes\.env` on Windows).
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -216,8 +215,9 @@ Everything is optional except the Hermes key, which the server can also read fro
 | `DUET_HOST` | `127.0.0.1` | bind address; `0.0.0.0` only inside a container or a firewall |
 | `DUET_PUBLIC_URL` | – | the URL the phone uses (needed for iOS push) |
 | `DUET_HERMES_URL` | `http://127.0.0.1:8642` | Hermes gateway |
+| `DUET_GATEWAY_KEYS` | – | JSON map of gateway URL/origin to its own API key; the primary key is never sent to another origin |
 | `DUET_HERMES_KEY` / `API_SERVER_KEY` | – | Hermes API key |
-| `HERMES_HOME` | `~/.hermes` | Hermes home directory (used for `.env` key fallback and default `duet-chrome` profile) |
+| `HERMES_HOME` | `~/.hermes` (POSIX) / `%LOCALAPPDATA%\hermes` (Windows) | Hermes home directory (used for `.env` key fallback and default `duet-chrome` profile) |
 | `DUET_HERMES_MODEL` | `hermes-agent` | model name sent to Hermes `/v1/runs` |
 | `DUET_USER_NAME` | – | how the agent addresses you |
 | `DUET_CONTEXT_FILE` | `./context.local.md` | shared memory / context sources file |
@@ -269,3 +269,14 @@ echo 'DUET_TTS_EXT=.wav' >> .env
 ```
 
 macOS needs nothing: `say` plus `afconvert` (both built in) produce an AAC clip Safari and Chrome both play.
+
+Windows can use its built-in SAPI voices without an API key:
+
+```powershell
+# Run from the checkout; use the absolute path if your checkout contains spaces.
+$tts = (Resolve-Path scripts/windows-tts.ps1).Path
+Add-Content .env "DUET_TTS_CMD=powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $tts -Out {out}"
+Add-Content .env 'DUET_TTS_EXT=.wav'
+```
+
+The helper defaults to **Microsoft Zira Desktop**. Edit its `$Voice` default to use another installed Windows voice.

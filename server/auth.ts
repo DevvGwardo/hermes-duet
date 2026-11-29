@@ -111,9 +111,12 @@ export function isHttps(req: Request) {
 export function sameOrigin(req: Request): boolean {
   const origin = req.headers.get('origin');
   if (!origin) return true; // non-browser clients and same-origin GET-ish navigations
-  const host = req.headers.get('x-forwarded-host') ?? req.headers.get('host');
   try {
-    return new URL(origin).host === host;
+    const target = new URL(req.url);
+    const forwardedHost = req.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+    const host = forwardedHost || target.host;
+    if (!host || /[\s\\/@]/.test(host)) return false;
+    return new URL(origin).origin === `${target.protocol}//${host}`;
   } catch {
     return false;
   }

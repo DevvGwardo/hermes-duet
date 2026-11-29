@@ -128,7 +128,7 @@ Currently, Hermes Duet operates a single, continuous chat thread. When a user ju
      - Brief decisions and watching items
    - Instant search results with highlighted snippets jumping directly to the message or deliverable.
 
-#### Data Schema (Implemented in `server/schema.ts`, `SCHEMA_VERSION = 4`)
+#### Data Schema (Implemented in `server/schema.ts`, `SCHEMA_VERSION = 5`)
 ```sql
 CREATE TABLE IF NOT EXISTS channels (
   id TEXT PRIMARY KEY,
@@ -302,7 +302,7 @@ Currently, Duet's proactive runs are strictly time-bound: the morning brief runs
 
 ## 4. Database Schema Evolution (`server/schema.ts`)
 
-Current schema is `SCHEMA_VERSION = 4`. Key additions beyond the initial tables (`items`, `tasks`, `files`, `runs`, `pages`, `kv`, `devices`, `push_subs`, `pair_codes`) include:
+Current schema is `SCHEMA_VERSION = 5`. Key additions beyond the initial tables (`items`, `tasks`, `files`, `runs`, `pages`, `kv`, `devices`, `push_subs`, `pair_codes`) include:
 
 ```sql
 -- Channels (plus idempotent addColumn migrations for instructions, group, repo)

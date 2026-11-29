@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS items (
   run_id TEXT, task_id TEXT, json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS items_created ON items(created_at, id);
+CREATE INDEX IF NOT EXISTS items_run_kind_created ON items(run_id, kind, created_at, id);
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, status TEXT NOT NULL, session_id TEXT, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL, json TEXT NOT NULL
@@ -241,6 +242,13 @@ export function backfillAssets(db: Database) {
       put.run(r.id, 'task', task.title, taskSearchText({ ...task, id: r.id }));
     } catch {}
   }
+  const pageCurrent = new Set<string>();
+  for (const row of db.query<{ json: string }, []>('SELECT json FROM pages').all()) {
+    try {
+      const page = JSON.parse(row.json) as Page;
+      if (page.file_id) pageCurrent.add(page.file_id);
+    } catch {}
+  }
   const fileRows = db.query<{ id: string; json: string }, []>('SELECT id, json FROM files').all();
   const parsedFiles: { id: string; entry: FileEntry }[] = [];
   const superseded = new Set<string>();
@@ -252,7 +260,7 @@ export function backfillAssets(db: Database) {
     } catch {}
   }
   for (const { id, entry } of parsedFiles) {
-    if (indexed.has(id) || superseded.has(id)) continue;
+    if (indexed.has(id) || superseded.has(id) || (entry.page_id && !pageCurrent.has(id))) continue;
     put.run(id, 'file', entry.title, entry.name);
   }
   for (const r of db.query<{ id: string; json: string }, []>('SELECT id, json FROM pages').all()) {

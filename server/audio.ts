@@ -5,7 +5,7 @@
 // play it), Piper, or an OpenAI-compatible TTS endpoint. Nothing is uploaded anywhere unless DUET_STT_URL /
 // DUET_TTS_URL says so.
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { CardData } from '../shared/types';
 import { config } from './config';
@@ -278,6 +278,28 @@ export async function transcribeFile(path: string, mime?: string): Promise<strin
 
 const ttsDir = () => join(config.dataDir, 'tts');
 const inFlightSpeak = new Map<string, Promise<{ path: string; mime: string }>>();
+const TTS_MAX_CONCURRENT = 2;
+const TTS_MAX_WAITERS = 20;
+let ttsRunning = 0;
+const ttsWaiters: Array<() => void> = [];
+
+async function acquireTtsSlot(): Promise<void> {
+  if (ttsRunning < TTS_MAX_CONCURRENT) {
+    ttsRunning++;
+    return;
+  }
+  if (ttsWaiters.length >= TTS_MAX_WAITERS) throw new UserError('speech synthesis is busy; try again shortly', 503);
+  await new Promise<void>((resolve) => ttsWaiters.push(resolve));
+}
+
+function releaseTtsSlot() {
+  const next = ttsWaiters.shift();
+  if (next) {
+    next();
+  } else {
+    ttsRunning--;
+  }
+}
 
 const TTS_VOICE_RE = /^[A-Za-z0-9._-]{1,40}$/;
 
@@ -296,14 +318,18 @@ export async function speak(text: string, opts?: { voice?: string }): Promise<{ 
   const key = createHash('sha256').update(`${JSON.stringify(target)}\n${voice ?? ''}\n${spokenText}`).digest('hex').slice(0, 16);
   const dir = ttsDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const ext = target.kind === 'http' ? '.mp3' : target.kind === 'say' ? '.m4a' : process.env.DUET_TTS_EXT?.trim() || '.wav';
+  const rawExt = target.kind === 'http' ? '.mp3' : target.kind === 'say' ? '.m4a' : process.env.DUET_TTS_EXT?.trim().toLowerCase() || '.wav';
+  const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`;
+  if (!EXT_TO_MIME[ext]) throw new UserError(`unsupported DUET_TTS_EXT: ${ext}`, 400);
   const out = join(dir, `${key}${ext}`);
-  const mime = ext === '.mp3' ? 'audio/mpeg' : ext === '.m4a' ? 'audio/mp4' : ext === '.ogg' ? 'audio/ogg' : 'audio/wav';
+  const mime = EXT_TO_MIME[ext];
   if (existsSync(out)) return { path: out, mime };
   const existing = inFlightSpeak.get(out);
   if (existing) return existing;
 
   const synth = (async () => {
+    await acquireTtsSlot();
+    try {
     const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
     const tmpOut = join(dir, `.${key}.${nonce}${ext}.tmp`);
     const tmpAiff = join(dir, `.${key}.${nonce}.aiff.tmp`);
@@ -336,10 +362,26 @@ export async function speak(text: string, opts?: { voice?: string }): Promise<{ 
       chmodSync(tmpOut, 0o600);
       renameSync(tmpOut, out);
       chmodSync(out, 0o600);
+      // Keep the local cache bounded: oldest clips go first once either budget is exceeded.
+      const clips = readdirSync(dir)
+        .filter((name) => !name.startsWith('.') && EXT_TO_MIME[extname(name).toLowerCase()])
+        .map((name) => ({ name, at: statSync(join(dir, name)).mtimeMs, size: statSync(join(dir, name)).size }))
+        .sort((a, b) => a.at - b.at);
+      let remaining = clips.length;
+      let total = clips.reduce((n, c) => n + c.size, 0);
+      for (const clip of clips) {
+        if (remaining <= 500 && total <= 200 * 1024 * 1024) break;
+        rmSync(join(dir, clip.name), { force: true });
+        remaining--;
+        total -= clip.size;
+      }
       return { path: out, mime };
     } finally {
       rmSync(tmpAiff, { force: true });
       rmSync(tmpOut, { force: true });
+    }
+    } finally {
+      releaseTtsSlot();
     }
   })();
 

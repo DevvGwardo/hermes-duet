@@ -51,6 +51,12 @@ test('an approval push offers one-tap Approve only when there is no draft to rea
   expect(JSON.stringify(drafted)).not.toContain('see you at 3');
 });
 
+test('content-only approvals are shown in the resume prompt and require reading first', () => {
+  const c = card({ content: 'SECRET-RENDERED-BODY-123' });
+  expect(approvalPush(item(c)).must_read).toBe(true);
+  expect(approvalPrompt(item(c), true)).toContain('SECRET-RENDERED-BODY-123');
+});
+
 test('a Hermes-native approval push never allows the command unseen', () => {
   const hermes = { kind: 'approval' as const, run_id: 'r', request_id: 'q', generation: 1 };
   const p = approvalPush(item(card({ title: 'Delete build output', body: 'Hermes wants to run:\n\n```\nrm -rf build\n```', action_label: 'Allow once', hermes })));

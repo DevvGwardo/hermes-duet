@@ -44,6 +44,21 @@ describe('paired routes', () => {
     expect(await res.json()).toMatchObject({ ok: true });
   });
 
+  test('the app shell blocks framing', async () => {
+    const origWebDir = config.webDir;
+    const dir = mkdtempSync(join(tmpdir(), 'duet-framing-'));
+    writeFileSync(join(dir, 'index.html'), '<html>ok</html>');
+    config.webDir = dir;
+    try {
+      const res = await app('/');
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    } finally {
+      config.webDir = origWebDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('an unpaired request is refused with JSON, not the app shell', async () => {
     const res = await app('/api/state');
     expect(res.status).toBe(401);
@@ -57,6 +72,7 @@ describe('paired routes', () => {
     const snap = (await res.json()) as any;
     expect(Array.isArray(snap.items)).toBe(true);
     expect(Array.isArray(snap.pending)).toBe(true);
+    expect(typeof snap.event_seq).toBe('number');
   });
 
   test('an upload of a type we do not take is refused with its reason, not a 500', async () => {

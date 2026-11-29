@@ -8,6 +8,7 @@ import {
   normalizeInput,
   normalizeUrl,
   onEvent,
+  sameCardOrigin,
   sameLoginSite,
   sameOriginSite,
   viewportMetrics,
@@ -164,6 +165,15 @@ describe('sameOriginSite', () => {
     expect(sameOriginSite('localhost', 'http://localhost:3000/login')).toBe(true);
     expect(sameOriginSite('http://localhost:3000', 'http://localhost:8080/login')).toBe(false);
     expect(sameOriginSite('https://shop.example.com', 'javascript:alert(1)')).toBe(false);
+  });
+});
+
+describe('sameCardOrigin', () => {
+  test('requires the exact HTTPS origin and rejects subdomains and cleartext', () => {
+    expect(sameCardOrigin('https://shop.example.com/checkout', 'https://shop.example.com/pay')).toBe(true);
+    expect(sameCardOrigin('https://shop.example.com/checkout', 'https://evil.shop.example.com/pay')).toBe(false);
+    expect(sameCardOrigin('https://shop.example.com/checkout', 'http://shop.example.com/pay')).toBe(false);
+    expect(sameCardOrigin('http://localhost:3000/checkout', 'http://localhost:3000/pay')).toBe(true);
   });
 });
 

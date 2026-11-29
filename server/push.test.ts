@@ -8,6 +8,10 @@ import type { SentDay } from './notify-prefs';
 import { presence } from './presence';
 import { hasSubscriptions, notify, saveSubscription } from './push';
 
+beforeEach(() => {
+  db.query('DELETE FROM push_subs').run();
+});
+
 test('saveSubscription rejects malformed subscriptions before touching the db', () => {
   expect(() => saveSubscription(null, 'd1')).toThrow('bad subscription');
   expect(() => saveSubscription({}, 'd1')).toThrow('bad subscription');
@@ -35,6 +39,10 @@ describe('notify', () => {
   let savedSubs: { endpoint: string; json: string; device_id: string | null; created_at: number }[] = [];
   const createdItemIds: string[] = [];
   const presenceCleanups: Array<() => void> = [];
+
+  beforeEach(() => {
+    db.query('DELETE FROM push_subs').run();
+  });
 
   const sub = (tag: string, deviceId = `dev-${tag}-${newId()}`) => {
     const endpoint = `https://push.example/${tag}-${newId()}`;

@@ -153,6 +153,8 @@ export interface CardData {
   merchant_host?: string;
   /** The hard ceiling the total was checked against (config.maxTransactionCents). */
   cap_cents?: number;
+  /** Provider promised when the payment card was posted; settlement must not silently downgrade it. */
+  card_provider?: 'privacy' | 'stripe' | 'revolut' | 'generic' | null;
   line_items?: PaymentItem[];
   /** Set when a single-use virtual card was issued for this payment. Never the card itself: only how it ended. */
   card_summary?: string;
@@ -470,6 +472,8 @@ export interface Capabilities {
 }
 
 export interface Snapshot {
+  /** Last server event sequence included in this snapshot; SSE replays everything after it. */
+  event_seq?: number;
   items: Item[];
   has_more: boolean;
   /** Every pending card, including ones older than the `items` page. */
@@ -480,6 +484,8 @@ export interface Snapshot {
   /** User-defined recurring routines, when the routines feature is enabled. */
   routines?: Routine[];
   files: FileEntry[];
+  /** Whether older deliverables exist beyond the snapshot window. */
+  has_more_files?: boolean;
   pages: Page[];
   /** Topic channels, newest activity last. The app opens the general one first. */
   channels: Channel[];
